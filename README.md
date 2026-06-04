@@ -25,7 +25,7 @@
 - 会自动发现项目和用户目录中的 skills、hooks、MCP 配置
 - 会在终端里展示工具执行过程和结果
 
-如果拿它和 Claude Code / Cursor Agent 这种更成熟的产品比，后面还可以继续补：
+如果拿它和 Claude Code / Cursor Agent 这种更成熟的产品比，后面还可以继续补（详细路线图见 [ROADMAP.md](ROADMAP.md)）：
 
 - 更全的 MCP 能力面，比如 resources、prompts、订阅和更完整的传输兼容
 - 更强的上下文管理，比如自动摘要、历史裁剪、长期记忆、文件索引
