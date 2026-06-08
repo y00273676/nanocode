@@ -1,75 +1,39 @@
-import json
 import os
 
-from config.normalize import NormalizedHook, NormalizedMCPServer, NormalizedSkill
-from config.adapters.common import (
-    expand_path,
-    normalize_hook_entries,
-    parse_mcp_servers_json,
-    scan_skill_dirs,
-)
-
-SOURCE = "claude"
+from config.adapters.common import ConfigAdapter, expand_path
 
 
-def skill_paths(cwd: str) -> list[tuple[str, str]]:
-    return [
-        (SOURCE, expand_path("~/.claude/skills")),
-        (SOURCE, os.path.join(cwd, ".claude/skills")),
-    ]
+class ClaudeAdapter(ConfigAdapter):
+    def __init__(self):
+        super().__init__("claude")
+
+    def skill_dirs(self, cwd: str) -> list[tuple[str, str]]:
+        return [
+            (self.source, expand_path("~/.claude/skills")),
+            (self.source, os.path.join(cwd, ".claude/skills")),
+        ]
+
+    def hooks_config_paths(self, cwd: str) -> list[tuple[str, str]]:
+        # Claude 的 hooks 分布在 settings.json 和 hooks/hooks.json 两种文件里
+        return [
+            (expand_path("~/.claude/settings.json"), cwd),
+            (os.path.join(cwd, ".claude/settings.json"), cwd),
+            (os.path.join(cwd, "hooks/hooks.json"), cwd),
+        ]
+
+    def mcp_config_paths(self, cwd: str) -> list[str]:
+        return [
+            expand_path("~/.claude/.mcp.json"),
+            expand_path("~/.claude/mcp.json"),
+            os.path.join(cwd, ".mcp.json"),
+        ]
+
+    def hooks_flat(self) -> bool:
+        return False
 
 
-def discover_skills(cwd: str) -> list[NormalizedSkill]:
-    return scan_skill_dirs(skill_paths(cwd))
-
-
-def _load_settings_hooks(path: str, hook_cwd: str) -> list[NormalizedHook]:
-    if not os.path.isfile(path):
-        return []
-    try:
-        with open(path) as f:
-            data = json.load(f)
-    except (OSError, json.JSONDecodeError):
-        return []
-    return normalize_hook_entries(data.get("hooks", {}), SOURCE, hook_cwd, flat=False)
-
-
-def load_hooks(cwd: str) -> list[NormalizedHook]:
-    paths = [
-        expand_path("~/.claude/settings.json"),
-        os.path.join(cwd, ".claude/settings.json"),
-        os.path.join(cwd, "hooks/hooks.json"),
-    ]
-    hooks: list[NormalizedHook] = []
-    for path in paths:
-        if path.endswith("hooks.json"):
-            if not os.path.isfile(path):
-                continue
-            try:
-                with open(path) as f:
-                    data = json.load(f)
-            except (OSError, json.JSONDecodeError):
-                continue
-            hooks.extend(normalize_hook_entries(data.get("hooks", {}), SOURCE, cwd, flat=False))
-        else:
-            hooks.extend(_load_settings_hooks(path, cwd))
-    return hooks
-
-
-def load_mcp_servers(cwd: str) -> list[NormalizedMCPServer]:
-    paths = [
-        expand_path("~/.claude/.mcp.json"),
-        expand_path("~/.claude/mcp.json"),
-        os.path.join(cwd, ".mcp.json"),
-    ]
-    servers: list[NormalizedMCPServer] = []
-    for path in paths:
-        if not os.path.isfile(path):
-            continue
-        try:
-            with open(path) as f:
-                data = json.load(f)
-        except (OSError, json.JSONDecodeError):
-            continue
-        servers.extend(parse_mcp_servers_json(data, SOURCE))
-    return servers
+# 模块级实例，保持和 loader.py 的接口兼容
+adapter = ClaudeAdapter()
+discover_skills = adapter.discover_skills
+load_hooks = adapter.load_hooks
+load_mcp_servers = adapter.load_mcp_servers

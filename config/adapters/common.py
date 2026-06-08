@@ -1,8 +1,9 @@
 from __future__ import annotations
 
-"""给 Cursor / Claude Code / Codex 适配器共用的解析辅助函数。"""
+"""给 Cursor / Claude Code / Codex 适配器共用的解析辅助函数和基类。"""
 
 import glob as globlib
+import json
 import os
 import re
 
@@ -50,7 +51,7 @@ def parse_frontmatter(content: str) -> tuple[dict[str, str], str]:
             continue
         key, val = line.split(":", 1)
         meta[key.strip()] = val.strip().strip("\"'")
-    body = content[end + 4 :].lstrip("\n")
+    body = content[end + 4:].lstrip("\n")
     return meta, body
 
 
@@ -196,3 +197,83 @@ def matcher_matches(matcher: str | None, value: str) -> bool:
         return bool(re.search(matcher, value, re.IGNORECASE))
     except re.error:
         return matcher.lower() in value.lower()
+
+
+def _read_json(path: str) -> dict | None:
+    """安全读取 JSON 文件，失败返回 None。"""
+    if not os.path.isfile(path):
+        return None
+    try:
+        with open(path) as f:
+            return json.load(f)
+    except (OSError, json.JSONDecodeError):
+        return None
+
+
+class ConfigAdapter:
+    """配置适配器的基类。
+
+    三个 provider（Cursor/Claude/Codex）的配置结构大同小异，
+    基类定义了模板方法，子类只需要覆盖差异部分（目录名、路径、格式）。
+    """
+
+    def __init__(self, source: str):
+        self.source = source
+
+    # ---- 子类需要覆盖的方法 ----
+
+    def skill_dirs(self, cwd: str) -> list[tuple[str, str]]:
+        """返回 skill 扫描目录列表。"""
+        raise NotImplementedError
+
+    def hooks_config_paths(self, cwd: str) -> list[tuple[str, str]]:
+        """返回 hooks 配置文件路径列表，每项是 (config_path, hook_cwd)。"""
+        raise NotImplementedError
+
+    def mcp_config_paths(self, cwd: str) -> list[str]:
+        """返回 MCP 配置文件路径列表。"""
+        raise NotImplementedError
+
+    def skill_skip_substrings(self) -> list[str]:
+        """skill 扫描时需要跳过的路径子串。"""
+        return []
+
+    def hooks_flat(self) -> bool:
+        """hooks 配置是否是 flat 格式（Cursor 是，Claude/Codex 不是）。"""
+        return False
+
+    # ---- 模板方法，子类通常不需要覆盖 ----
+
+    def discover_skills(self, cwd: str) -> list[NormalizedSkill]:
+        """扫描所有 skill 目录，返回归一化后的 skill 列表。"""
+        return scan_skill_dirs(
+            self.skill_dirs(cwd),
+            skip_substrings=self.skill_skip_substrings(),
+        )
+
+    def load_hooks(self, cwd: str) -> list[NormalizedHook]:
+        """从所有配置文件加载 hooks。"""
+        hooks: list[NormalizedHook] = []
+        for path, hook_cwd in self.hooks_config_paths(cwd):
+            data = _read_json(path)
+            if not data:
+                continue
+            hooks.extend(
+                normalize_hook_entries(
+                    data.get("hooks", {}),
+                    self.source,
+                    hook_cwd,
+                    flat=self.hooks_flat(),
+                )
+            )
+        return hooks
+
+    def load_mcp_servers(self, cwd: str) -> list[NormalizedMCPServer]:
+        """从所有配置文件加载 MCP server。"""
+        servers: list[NormalizedMCPServer] = []
+        for path in self.mcp_config_paths(cwd):
+            data = _read_json(path)
+            if not data:
+                continue
+            servers.extend(parse_mcp_servers_json(data, self.source))
+        return servers

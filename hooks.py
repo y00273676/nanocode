@@ -8,6 +8,7 @@ import subprocess
 
 from config.adapters.common import matcher_matches
 from config.normalize import NormalizedHook
+from tool_types import Tool
 
 
 def list_hooks_text(hooks: list[NormalizedHook]) -> str:
@@ -143,42 +144,47 @@ class HookRunner:
         updated = result.get("prompt") or result.get("updatedPrompt")
         return (updated if updated else prompt), None
 
-    def before_tool(self, tool_name: str, args: dict) -> tuple[dict | None, str | None]:
-        # 有些 hook 体系会把 shell / read / MCP 和普通工具分开，
-        # 所以这里会同时触发专用回调和通用回调。
-        match_value = tool_name
-        if tool_name == "bash":
-            match_value = args.get("cmd", tool_name)
+    def before_tool(self, tool: Tool, args: dict) -> tuple[dict | None, str | None]:
+        """工具执行前的 hook 路由。
+
+        根据 tool.category 决定触发哪些专用回调，同时总会触发通用的 pre_tool_use。
+        这样不用再用字符串匹配判断工具类型。
+        """
+        match_value = tool.name
+
+        # 根据工具类别触发专用回调
+        if tool.category == "shell":
             shell_result = self.run(
                 "before_shell",
                 {"command": args.get("cmd", ""), "cwd": self.project_cwd},
-                match_value=match_value,
+                match_value=args.get("cmd", ""),
             )
             if shell_result.get("permission") == "deny":
                 return None, shell_result.get("agent_message", "denied by hook")
 
-        if tool_name == "read":
+        if tool.category in ("file", "read"):
             read_result = self.run(
                 "before_read",
-                {"path": args.get("path", ""), "tool": tool_name},
+                {"path": args.get("path", ""), "tool": tool.name},
                 match_value="Read",
             )
             if read_result.get("permission") == "deny":
                 return None, read_result.get("agent_message", "denied by hook")
 
-        if tool_name.startswith("mcp__"):
+        if tool.category == "mcp":
             mcp_result = self.run(
                 "before_mcp",
-                {"tool": tool_name, "input": args},
-                match_value=tool_name,
+                {"tool": tool.name, "input": args},
+                match_value=tool.name,
             )
             if mcp_result.get("permission") == "deny":
                 return None, mcp_result.get("agent_message", "denied by hook")
 
+        # 通用的 pre_tool_use 总会触发
         result = self.run(
             "pre_tool_use",
-            {"tool": tool_name, "input": args},
-            match_value=tool_name,
+            {"tool": tool.name, "input": args},
+            match_value=match_value,
         )
         if result.get("permission") == "deny":
             return None, result.get("agent_message", "denied by hook")
@@ -187,28 +193,32 @@ class HookRunner:
             return updated, None
         return args, None
 
-    def after_tool(self, tool_name: str, args: dict, result: str) -> None:
-        # 工具执行后的 hooks 都是尽力而为，主要用于审计、轻量防护，
-        # 或者做一些后续联动。
-        payload = {"tool": tool_name, "input": args, "result": result}
-        self.run("post_tool_use", payload, match_value=tool_name)
-        if tool_name == "bash":
+    def after_tool(self, tool: Tool, args: dict, result: str) -> None:
+        """工具执行后的 hook 路由。
+
+        都是尽力而为，主要用于审计、轻量防护，或者做一些后续联动。
+        """
+        payload = {"tool": tool.name, "input": args, "result": result}
+        self.run("post_tool_use", payload, match_value=tool.name)
+
+        # 根据工具类别触发专用回调
+        if tool.category == "shell":
             self.run(
                 "after_shell",
                 {"command": args.get("cmd", ""), "output": result},
                 match_value=args.get("cmd", ""),
             )
-        if tool_name in ("write", "edit"):
+        if tool.category in ("file", "read") and tool.name in ("write", "edit"):
             self.run(
                 "after_edit",
-                {"path": args.get("path", ""), "tool": tool_name},
-                match_value=tool_name,
+                {"path": args.get("path", ""), "tool": tool.name},
+                match_value=tool.name,
             )
-        if tool_name.startswith("mcp__"):
-            self.run("after_mcp", payload, match_value=tool_name)
+        if tool.category == "mcp":
+            self.run("after_mcp", payload, match_value=tool.name)
         if isinstance(result, str) and result.startswith("error:"):
             self.run(
                 "post_tool_use_failure",
                 {**payload, "error": result},
-                match_value=tool_name,
+                match_value=tool.name,
             )

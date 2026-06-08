@@ -11,12 +11,13 @@ import json
 import os
 import re
 import urllib.request
+from typing import Callable
 
 from config.loader import load_all
 from hooks import HookRunner, list_hooks_text
 from mcp_manager import MCPManager
-from registry import make_schema, run_tool
-from skills import build_system_prompt, list_skills_text, load_skill_body
+from registry import make_registry
+from skills import build_system_prompt
 from theme import BLUE, BOLD, CYAN, DIM, GREEN, RED, RESET
 
 OPENROUTER_KEY = os.environ.get("OPENROUTER_API_KEY")
@@ -31,7 +32,7 @@ MODEL = os.environ.get(
 )
 
 
-def call_api(messages, system_prompt, mcp: MCPManager | None, skills):
+def call_api(messages, system_prompt, tools_schema):
     """把当前对话和工具清单一起发给模型。
 
     模型只有在请求里看见工具定义，才知道自己能用哪些工具，
@@ -45,7 +46,7 @@ def call_api(messages, system_prompt, mcp: MCPManager | None, skills):
                 "max_tokens": 8192,
                 "system": system_prompt,
                 "messages": messages,
-                "tools": make_schema(mcp, skills),
+                "tools": tools_schema,
             }
         ).encode(),
         headers={
@@ -86,6 +87,97 @@ def print_status(cfg, mcp: MCPManager | None, mcp_errors: list[str]):
         print(f"{RED}⏺ MCP {err}{RESET}")
 
 
+# ---- 命令注册系统 ----
+# 替代之前主循环里的 if-elif 链，让新增命令只需加一个函数。
+
+class CommandContext:
+    """命令执行时的上下文，持有所有可变状态。
+
+    之前这些变量散落在 main() 的局部作用域里，
+    现在集中到一个对象里，命令函数通过它访问和修改状态。
+    """
+    def __init__(self):
+        self.messages: list[dict] = []
+        self.should_exit = False
+        self.cfg = None
+        self.hook_runner: HookRunner | None = None
+        self.mcp: MCPManager | None = None
+        self.registry = None
+
+
+COMMANDS: dict[str, Callable[[CommandContext, str], None]] = {}
+
+
+def command(name: str):
+    """命令注册装饰器。
+
+    用法：
+        @command("/q")
+        def quit_cmd(ctx, args):
+            ctx.should_exit = True
+    """
+    def decorator(fn: Callable[[CommandContext, str], None]):
+        COMMANDS[name] = fn
+        return fn
+    return decorator
+
+
+@command("/q")
+def _quit_cmd(ctx: CommandContext, args: str):
+    ctx.should_exit = True
+
+
+@command("/c")
+def _clear_cmd(ctx: CommandContext, args: str):
+    ctx.messages = []
+    print(f"{GREEN}⏺ Cleared conversation{RESET}")
+
+
+@command("/skills")
+def _skills_cmd(ctx: CommandContext, args: str):
+    from skills import list_skills_text
+    print(list_skills_text(ctx.cfg.skills))
+
+
+@command("/hooks")
+def _hooks_cmd(ctx: CommandContext, args: str):
+    print(list_hooks_text(ctx.cfg.hooks))
+
+
+@command("/skill")
+def _skill_cmd(ctx: CommandContext, args: str):
+    """手动加载某个 skill 到上下文。
+
+    适合用户已经知道接下来应该用哪个技能的场景。
+    """
+    from skills import load_skill_body
+    name = args.strip()
+    if not name:
+        print(f"{RED}⏺ Usage: /skill <name>{RESET}")
+        return
+    match = next((s for s in ctx.cfg.skills if s.name == name or s.id == name), None)
+    if not match:
+        print(f"{RED}⏺ Skill not found: {name}{RESET}")
+        return
+    body = load_skill_body(match.path)
+    ctx.messages.append({"role": "user", "content": f"Use this skill:\n\n{body}"})
+    print(f"{GREEN}⏺ Loaded skill: {match.name}{RESET}")
+
+
+def handle_command(ctx: CommandContext, user_input: str) -> bool:
+    """尝试把用户输入当命令处理，返回是否被处理了。"""
+    if not user_input.startswith("/"):
+        return False
+    parts = user_input.split(maxsplit=1)
+    cmd_name = parts[0]
+    cmd_args = parts[1] if len(parts) > 1 else ""
+    handler = COMMANDS.get(cmd_name)
+    if not handler:
+        return False
+    handler(ctx, cmd_args)
+    return True
+
+
 def main():
     """运行交互式 agent 循环。
 
@@ -105,10 +197,20 @@ def main():
         mcp_errors = mcp.start_all()
 
     hook_runner and hook_runner.session_start()
+
+    # 构建工具注册表，一次性注册所有工具
+    registry = make_registry(mcp=mcp, skills=cfg.skills)
+    tools_schema = registry.schema()
+
     system_prompt = build_system_prompt(cwd, cfg.skills)
     print_status(cfg, mcp, mcp_errors)
 
-    messages = []
+    ctx = CommandContext()
+    ctx.cfg = cfg
+    ctx.hook_runner = hook_runner
+    ctx.mcp = mcp
+    ctx.registry = registry
+
     try:
         while True:
             try:
@@ -117,29 +219,11 @@ def main():
                 print(separator())
                 if not user_input:
                     continue
-                if user_input in ("/q", "exit"):
-                    break
-                if user_input == "/c":
-                    # 清空对话只会丢掉历史消息，不会改变当前的 agent 配置。
-                    messages = []
-                    print(f"{GREEN}⏺ Cleared conversation{RESET}")
-                    continue
-                if user_input == "/skills":
-                    print(list_skills_text(cfg.skills))
-                    continue
-                if user_input == "/hooks":
-                    print(list_hooks_text(cfg.hooks))
-                    continue
-                if user_input.startswith("/skill "):
-                    # 手动加载 skill 适合用户已经知道接下来应该用哪个技能。
-                    name = user_input.split(maxsplit=1)[1]
-                    match = next((s for s in cfg.skills if s.name == name or s.id == name), None)
-                    if not match:
-                        print(f"{RED}⏺ Skill not found: {name}{RESET}")
-                        continue
-                    body = load_skill_body(match.path)
-                    messages.append({"role": "user", "content": f"Use this skill:\n\n{body}"})
-                    print(f"{GREEN}⏺ Loaded skill: {match.name}{RESET}")
+
+                # 命令处理
+                if handle_command(ctx, user_input):
+                    if ctx.should_exit:
+                        break
                     continue
 
                 if hook_runner:
@@ -149,12 +233,12 @@ def main():
                         print(f"{RED}⏺ {deny_reason}{RESET}")
                         continue
 
-                messages.append({"role": "user", "content": user_input})
+                ctx.messages.append({"role": "user", "content": user_input})
 
                 while True:
                     # 只要模型还在要工具，我们就继续循环；
                     # 一旦它开始正常输出文本，就说明这一轮可以结束了。
-                    response = call_api(messages, system_prompt, mcp, cfg.skills)
+                    response = call_api(ctx.messages, system_prompt, tools_schema)
                     content_blocks = response.get("content", [])
                     tool_results = []
 
@@ -172,12 +256,10 @@ def main():
                                 f"\n{GREEN}⏺ {tool_name.capitalize()}{RESET}({DIM}{preview_val}{RESET})"
                             )
 
-                            result = run_tool(
+                            result = registry.run(
                                 tool_name,
                                 tool_args,
                                 hooks=hook_runner,
-                                mcp=mcp,
-                                skills=cfg.skills,
                             )
                             result_lines = result.split("\n")
                             preview = result_lines[0][:60]
@@ -195,10 +277,10 @@ def main():
                                 }
                             )
 
-                    messages.append({"role": "assistant", "content": content_blocks})
+                    ctx.messages.append({"role": "assistant", "content": content_blocks})
                     if not tool_results:
                         break
-                    messages.append({"role": "user", "content": tool_results})
+                    ctx.messages.append({"role": "user", "content": tool_results})
 
                 print()
 
