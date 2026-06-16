@@ -10,15 +10,22 @@ Supports Skills / Hooks / MCP configs from Cursor, Claude Code, and Codex.
 import json
 import os
 import re
+import urllib.error
 import urllib.request
+from concurrent.futures import ThreadPoolExecutor
 from typing import Callable
 
 from config.loader import load_all
 from hooks import HookRunner, list_hooks_text
+from memory import maybe_compress
+from planning import after_tool_nudge, prepare_user_turn
 from mcp_manager import MCPManager
 from registry import make_registry
+from retry import MAX_RETRIES, retry_with_backoff
 from skills import build_system_prompt
+from snapshots import get_store
 from theme import BLUE, BOLD, CYAN, DIM, GREEN, RED, RESET
+from tool_types import RetryableError
 
 OPENROUTER_KEY = os.environ.get("OPENROUTER_API_KEY")
 API_URL = (
@@ -32,23 +39,20 @@ MODEL = os.environ.get(
 )
 
 
-def call_api(messages, system_prompt, tools_schema):
-    """把当前对话和工具清单一起发给模型。
-
-    模型只有在请求里看见工具定义，才知道自己能用哪些工具，
-    所以这个函数就是聊天循环和工具执行之间的桥梁。
-    """
+def _call_api_once(messages, system_prompt, tools_schema):
+    """单次 API 请求，网络/5xx 错误抛出 RetryableError。"""
+    payload = {
+        "model": MODEL,
+        "max_tokens": 8192,
+        "system": system_prompt,
+        "messages": messages,
+        "tools": tools_schema,
+    }
+    if not OPENROUTER_KEY:
+        payload["tool_choice"] = {"type": "auto", "disable_parallel_tool_use": False}
     request = urllib.request.Request(
         API_URL,
-        data=json.dumps(
-            {
-                "model": MODEL,
-                "max_tokens": 8192,
-                "system": system_prompt,
-                "messages": messages,
-                "tools": tools_schema,
-            }
-        ).encode(),
+        data=json.dumps(payload).encode(),
         headers={
             "Content-Type": "application/json",
             "anthropic-version": "2023-06-01",
@@ -59,8 +63,23 @@ def call_api(messages, system_prompt, tools_schema):
             ),
         },
     )
-    response = urllib.request.urlopen(request)
+    try:
+        response = urllib.request.urlopen(request, timeout=120)
+    except urllib.error.HTTPError as err:
+        if err.code in (429, 500, 502, 503, 504):
+            raise RetryableError(f"HTTP {err.code}: {err.reason}") from err
+        body = err.read().decode(errors="replace")
+        raise RuntimeError(f"HTTP {err.code}: {body}") from err
+    except (urllib.error.URLError, TimeoutError, OSError) as err:
+        raise RetryableError(str(err)) from err
     return json.loads(response.read())
+
+
+def call_api(messages, system_prompt, tools_schema):
+    """把当前对话和工具清单一起发给模型，可重试错误自动退避重试。"""
+    return retry_with_backoff(
+        lambda: _call_api_once(messages, system_prompt, tools_schema)
+    )
 
 
 def separator():
@@ -69,6 +88,61 @@ def separator():
 
 def render_markdown(text):
     return re.sub(r"\*\*(.+?)\*\*", f"{BOLD}\\1{RESET}", text)
+
+
+def _print_tool_result(tool_name: str, tool_args: dict, result: str) -> None:
+    preview_val = str(list(tool_args.values())[0])[:50] if tool_args else ""
+    print(f"\n{GREEN}⏺ {tool_name.capitalize()}{RESET}({DIM}{preview_val}{RESET})")
+    result_lines = result.split("\n")
+    preview = result_lines[0][:60]
+    if len(result_lines) > 1:
+        preview += f" ... +{len(result_lines) - 1} lines"
+    elif result_lines and len(result_lines[0]) > 60:
+        preview += "..."
+    print(f"  {DIM}⎿  {preview}{RESET}")
+
+
+def run_tool_batch(
+    registry,
+    tool_blocks: list[dict],
+    *,
+    hooks: HookRunner | None,
+) -> list[dict]:
+    """并行执行同一轮的所有 tool_use，并按原始顺序返回 tool_result。"""
+    if not tool_blocks:
+        return []
+
+    store = get_store()
+    store.begin_batch()
+
+    def execute(block: dict) -> tuple[str, str]:
+        result = registry.run(block["name"], block["input"], hooks=hooks)
+        return block["id"], result
+
+    try:
+        if len(tool_blocks) == 1:
+            pairs = [execute(tool_blocks[0])]
+        else:
+            with ThreadPoolExecutor(max_workers=min(len(tool_blocks), 8)) as pool:
+                pairs = list(pool.map(execute, tool_blocks))
+        store.commit_batch()
+    except Exception:
+        store.discard_batch()
+        raise
+
+    results_by_id = dict(pairs)
+    tool_results = []
+    for block in tool_blocks:
+        result = results_by_id[block["id"]]
+        _print_tool_result(block["name"], block["input"], result)
+        tool_results.append(
+            {
+                "type": "tool_result",
+                "tool_use_id": block["id"],
+                "content": result,
+            }
+        )
+    return tool_results
 
 
 def print_status(cfg, mcp: MCPManager | None, mcp_errors: list[str]):
@@ -130,6 +204,7 @@ def _quit_cmd(ctx: CommandContext, args: str):
 @command("/c")
 def _clear_cmd(ctx: CommandContext, args: str):
     ctx.messages = []
+    get_store().clear()
     print(f"{GREEN}⏺ Cleared conversation{RESET}")
 
 
@@ -233,54 +308,44 @@ def main():
                         print(f"{RED}⏺ {deny_reason}{RESET}")
                         continue
 
-                ctx.messages.append({"role": "user", "content": user_input})
+                ctx.messages.append({
+                    "role": "user",
+                    "content": prepare_user_turn(user_input, ctx.messages),
+                })
 
                 while True:
+                    # 接近 token 上限时压缩早期对话，避免长会话爆上下文
+                    ctx.messages = maybe_compress(ctx.messages)
+
                     # 只要模型还在要工具，我们就继续循环；
                     # 一旦它开始正常输出文本，就说明这一轮可以结束了。
-                    response = call_api(ctx.messages, system_prompt, tools_schema)
+                    try:
+                        response = call_api(ctx.messages, system_prompt, tools_schema)
+                    except RetryableError as err:
+                        print(
+                            f"{RED}⏺ API failed after {MAX_RETRIES} retries: {err}{RESET}"
+                        )
+                        break
                     content_blocks = response.get("content", [])
-                    tool_results = []
+                    tool_blocks = [b for b in content_blocks if b["type"] == "tool_use"]
 
                     for block in content_blocks:
                         if block["type"] == "text":
                             print(f"\n{CYAN}⏺{RESET} {render_markdown(block['text'])}")
 
-                        if block["type"] == "tool_use":
-                            # 模型选中了某个工具，并给出了参数。
-                            # 我们在本地执行，再把结果回灌给模型继续推理。
-                            tool_name = block["name"]
-                            tool_args = block["input"]
-                            preview_val = str(list(tool_args.values())[0])[:50] if tool_args else ""
-                            print(
-                                f"\n{GREEN}⏺ {tool_name.capitalize()}{RESET}({DIM}{preview_val}{RESET})"
-                            )
-
-                            result = registry.run(
-                                tool_name,
-                                tool_args,
-                                hooks=hook_runner,
-                            )
-                            result_lines = result.split("\n")
-                            preview = result_lines[0][:60]
-                            if len(result_lines) > 1:
-                                preview += f" ... +{len(result_lines) - 1} lines"
-                            elif result_lines and len(result_lines[0]) > 60:
-                                preview += "..."
-                            print(f"  {DIM}⎿  {preview}{RESET}")
-
-                            tool_results.append(
-                                {
-                                    "type": "tool_result",
-                                    "tool_use_id": block["id"],
-                                    "content": result,
-                                }
-                            )
+                    tool_results = run_tool_batch(
+                        registry,
+                        tool_blocks,
+                        hooks=hook_runner,
+                    )
 
                     ctx.messages.append({"role": "assistant", "content": content_blocks})
                     if not tool_results:
                         break
                     ctx.messages.append({"role": "user", "content": tool_results})
+                    nudge = after_tool_nudge(tool_results, ctx.messages)
+                    if nudge:
+                        ctx.messages.append({"role": "user", "content": nudge})
 
                 print()
 

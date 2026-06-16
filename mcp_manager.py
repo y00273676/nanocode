@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from config.normalize import NormalizedMCPServer
 from mcp_client import MCPClient
+from tool_types import FatalError, RetryableError
 
 
 class MCPManager:
@@ -61,11 +62,21 @@ class MCPManager:
     def call(self, qualified_name: str, arguments: dict) -> str:
         client = self._tool_index.get(qualified_name)
         if not client:
-            return f"error: unknown MCP tool {qualified_name}"
+            raise FatalError(
+                f"unknown MCP tool {qualified_name}",
+                error_type="tool_not_found",
+                suggestion="Use tools from the MCP tools/list response",
+            )
         try:
             return client.call_tool(qualified_name, arguments)
+        except RetryableError:
+            raise
+        except FatalError:
+            raise
+        except (ConnectionError, TimeoutError, OSError) as err:
+            raise RetryableError(str(err)) from err
         except Exception as err:
-            return f"error: {err}"
+            raise FatalError(str(err), error_type="mcp_error") from err
 
     @property
     def server_names(self) -> list[str]:

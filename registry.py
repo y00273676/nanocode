@@ -6,7 +6,17 @@ from hooks import HookRunner
 from mcp_manager import MCPManager
 from config.normalize import NormalizedSkill
 from skills import find_skill_matches, list_skills_text, load_skill_body
-from tool_types import Param, Tool, ToolError
+from retry import retry_with_backoff
+from tool_types import (
+    FatalError,
+    Param,
+    RetryableError,
+    Tool,
+    ToolError,
+    format_fatal_result,
+    format_retry_exhausted_result,
+    format_tool_error,
+)
 from tools_builtin import BUILTIN_TOOLS
 
 
@@ -100,22 +110,30 @@ class ToolRegistry:
         """
         tool = self._tools.get(name)
         if not tool:
-            return f"error: unknown tool {name}"
+            return format_fatal_result(
+                "tool_not_found",
+                f"Tool '{name}' does not exist",
+                "Use only tools from the provided schema",
+            )
 
         # hooks 可以改写参数或拒绝执行
         if hooks:
             args, deny = hooks.before_tool(tool, args)
             if deny:
-                return f"error: {deny}"
+                return format_fatal_result("hook_denied", deny, "Adjust the request or disable the hook")
             if args is None:
-                return "error: denied by hook"
+                return format_fatal_result("hook_denied", "denied by hook")
 
         try:
-            result = self._dispatch(tool, args)
+            result = retry_with_backoff(lambda: self._dispatch(tool, args))
+        except RetryableError as err:
+            result = format_retry_exhausted_result(str(err), 3)
+        except FatalError as err:
+            result = format_tool_error(err)
         except ToolError as err:
-            result = f"error: {err}"
+            result = format_tool_error(err)
         except Exception as err:
-            result = f"error: {err}"
+            result = format_tool_error(err)
 
         # hooks 的 after 回调只做审计和轻量通知
         if hooks:
@@ -130,24 +148,36 @@ class ToolRegistry:
         if tool.name == "load_skill":
             skills = getattr(self, "_skills", None)
             if not skills:
-                return "error: no skills available"
+                raise FatalError(
+                    "no skills available",
+                    error_type="skill_not_found",
+                    suggestion="Check skill directories or use /skills",
+                )
             query = args.get("skill", "")
             matches = find_skill_matches(skills, query)
             if not matches:
-                return f"error: skill not found: {query}"
+                raise FatalError(
+                    f"skill not found: {query}",
+                    error_type="skill_not_found",
+                    suggestion="Use list_skills to see available skills",
+                )
             if len(matches) > 1:
                 options = "\n".join(
                     f"- {skill.id} | {skill.name} [{skill.source}] — {skill.path}"
                     for skill in matches[:10]
                 )
-                return f"error: skill query matched multiple skills:\n{options}"
+                raise FatalError(
+                    f"skill query matched multiple skills:\n{options}",
+                    error_type="skill_ambiguous",
+                    suggestion="Provide a more specific skill name or id",
+                )
             return load_skill_body(matches[0].path)
 
         # MCP 工具：交给 MCPManager
         if tool.category == "mcp":
             mcp = getattr(self, "_mcp", None)
             if not mcp:
-                return f"error: MCP not available"
+                raise FatalError("MCP not available", error_type="mcp_unavailable")
             return mcp.call(tool.name, args)
 
         # 内置工具：直接调用 handler

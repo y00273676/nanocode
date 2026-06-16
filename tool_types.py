@@ -6,17 +6,78 @@ from __future__ import annotations
 让整个工具链路有清晰的类型约束，而不是靠字符串解析。
 """
 
+import json
 from dataclasses import dataclass, field
 from typing import Callable, Protocol
 
 
 class ToolError(Exception):
-    """工具执行失败时抛出的异常。
-
-    替代之前到处返回 'error: xxx' 字符串的做法，
-    让错误处理更结构化，也更容易被上层分类和重试。
-    """
+    """工具执行失败时抛出的异常基类。"""
     pass
+
+
+class RetryableError(ToolError):
+    """可重试错误：网络超时、5xx、rate limit 等。"""
+    pass
+
+
+class FatalError(ToolError):
+    """不可重试错误：权限拒绝、语法错误、tool 不存在等。"""
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        error_type: str = "fatal",
+        suggestion: str = "",
+    ):
+        super().__init__(message)
+        self.error_type = error_type
+        self.suggestion = suggestion
+
+
+def format_fatal_result(
+    error_type: str,
+    message: str,
+    suggestion: str = "",
+) -> str:
+    """生成结构化 fatal 错误，供 tool_result 回灌给模型。"""
+    return json.dumps(
+        {
+            "error": True,
+            "retryable": False,
+            "type": error_type,
+            "message": message,
+            "suggestion": suggestion,
+        },
+        ensure_ascii=False,
+    )
+
+
+def format_retry_exhausted_result(message: str, attempts: int) -> str:
+    """可重试错误耗尽重试次数后的结果。"""
+    return json.dumps(
+        {
+            "error": True,
+            "retryable": False,
+            "type": "retry_exhausted",
+            "message": message,
+            "retries": attempts,
+            "suggestion": "Check network or try again later",
+        },
+        ensure_ascii=False,
+    )
+
+
+def format_tool_error(err: Exception) -> str:
+    """把异常格式化为结构化 tool_result 文本。"""
+    if isinstance(err, FatalError):
+        return format_fatal_result(err.error_type, str(err), err.suggestion)
+    if isinstance(err, RetryableError):
+        return format_retry_exhausted_result(str(err), 1)
+    if isinstance(err, ToolError):
+        return format_fatal_result("tool_error", str(err))
+    return format_fatal_result("internal_error", str(err), "Try a different approach")
 
 
 # 工具类别，决定 hook 事件的路由

@@ -7,6 +7,8 @@ import os
 import re
 import subprocess
 
+from patch_utils import apply_unified_patch, unified_diff
+from snapshots import _BASELINE_MISSING, get_store
 from theme import DIM, RESET
 from tool_types import Param, Tool, safe_read, safe_readlines, safe_write
 
@@ -24,29 +26,26 @@ def _read_handler(args: dict) -> str:
 
 
 def _write_handler(args: dict) -> str:
-    """用给定内容覆盖写入文件。
-
-    这是最直接的写入方式：模型给什么内容，我们就原样写到磁盘。
-    """
-    safe_write(args["path"], args["content"])
+    """用给定内容覆盖写入文件。"""
+    path = args["path"]
+    get_store().record_file(path)
+    safe_write(path, args["content"])
     return "ok"
 
 
 def _edit_handler(args: dict) -> str:
-    """替换一个唯一字符串；如果要求，也可以替换全部匹配。
-
-    我们更偏向字符串替换，而不是模糊 patch，因为它更容易推理，
-    也更容易保持修改结果稳定可控。
-    """
-    text = safe_read(args["path"])
+    """替换一个唯一字符串；如果要求，也可以替换全部匹配。"""
+    path = args["path"]
+    text = safe_read(path)
     old, new = args["old"], args["new"]
     if old not in text:
         return "error: old_string not found"
     count = text.count(old)
     if not args.get("all") and count > 1:
         return f"error: old_string appears {count} times, must be unique (use all=true)"
+    get_store().record_file(path)
     replacement = text.replace(old, new) if args.get("all") else text.replace(old, new, 1)
-    safe_write(args["path"], replacement)
+    safe_write(path, replacement)
     return "ok"
 
 
@@ -84,10 +83,8 @@ def _grep_handler(args: dict) -> str:
 
 
 def _bash_handler(args: dict) -> str:
-    """执行 shell 命令，并把合并后的输出实时打印到终端。
-
-    这是一个"逃生口"：凡是用 shell 做更顺手的事情，都可以走这里。
-    """
+    """执行 shell 命令，并把合并后的输出实时打印到终端。"""
+    get_store().record_bash(args["cmd"])
     proc = subprocess.Popen(
         args["cmd"],
         shell=True,
@@ -109,6 +106,32 @@ def _bash_handler(args: dict) -> str:
         proc.kill()
         output_lines.append("\n(timed out after 30s)")
     return "".join(output_lines).strip() or "(empty)"
+
+
+def _undo_handler(_args: dict) -> str:
+    """回退最近一次 write/edit/bash 变更。"""
+    return get_store().undo()
+
+
+def _diff_handler(args: dict) -> str:
+    """返回文件相对最近一次 write/edit 前的 unified diff。"""
+    path = args["path"]
+    store = get_store()
+    baseline = store.baseline(path)
+    if baseline is _BASELINE_MISSING:
+        return "error: no baseline for this file (no prior write/edit recorded)"
+    current = safe_read(path)
+    return unified_diff(baseline, current, path)
+
+
+def _patch_handler(args: dict) -> str:
+    """应用 unified diff 补丁到文件。"""
+    path = args["path"]
+    text = safe_read(path)
+    get_store().record_file(path)
+    patched = apply_unified_patch(text, args["hunks"])
+    safe_write(path, patched)
+    return "ok"
 
 
 # 所有内置工具，统一用 Tool dataclass 定义。
@@ -175,5 +198,31 @@ BUILTIN_TOOLS: list[Tool] = [
         ],
         handler=_bash_handler,
         category="shell",
+    ),
+    Tool(
+        name="undo",
+        description="Revert the last write/edit/bash change batch",
+        params=[],
+        handler=_undo_handler,
+        category="file",
+    ),
+    Tool(
+        name="diff",
+        description="Show unified diff since last write/edit on this file",
+        params=[
+            Param(name="path", type="string", description="File path"),
+        ],
+        handler=_diff_handler,
+        category="file",
+    ),
+    Tool(
+        name="patch",
+        description="Apply unified diff hunks to a file",
+        params=[
+            Param(name="path", type="string", description="File path"),
+            Param(name="hunks", type="string", description="Unified diff hunks"),
+        ],
+        handler=_patch_handler,
+        category="file",
     ),
 ]

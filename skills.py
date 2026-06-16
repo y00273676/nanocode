@@ -104,7 +104,13 @@ def find_skill_matches(skills: list[NormalizedSkill], query: str) -> list[Normal
 
 def build_system_prompt(cwd: str, skills: list[NormalizedSkill]) -> str:
     """构建基础系统提示词，并附上本地说明和 skills 上下文。"""
-    parts = [f"Concise coding assistant. cwd: {cwd}"]
+    parts = [
+        f"Concise coding assistant. cwd: {cwd}",
+        (
+            "For multi-step work, keep a numbered plan in [PLAN]...[/PLAN] tags, "
+            "execute one step at a time, and revise the plan when steps fail."
+        ),
+    ]
     instructions = load_instructions(cwd)
     if instructions:
         parts.append("\n## Project instructions\n" + instructions)
