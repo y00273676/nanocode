@@ -6,8 +6,9 @@ from __future__ import annotations
 计划本身存在于 messages 里，由模型读写。
 """
 
-import json
 import re
+
+from result_types import tool_result_is_failure
 
 PLAN_OPEN = "[PLAN]"
 PLAN_CLOSE = "[/PLAN]"
@@ -84,18 +85,7 @@ def prepare_user_turn(user_input: str, messages: list[dict]) -> str:
 
 def tool_result_failed(content: str) -> bool:
     """判断 tool_result 是否表示步骤失败。"""
-    content = content.strip()
-    if not content:
-        return False
-    if content.startswith("error:"):
-        return True
-    if content.startswith("{"):
-        try:
-            data = json.loads(content)
-            return bool(data.get("error"))
-        except json.JSONDecodeError:
-            pass
-    return False
+    return tool_result_is_failure(content)
 
 
 def after_tool_nudge(tool_results: list[dict], messages: list[dict]) -> str | None:

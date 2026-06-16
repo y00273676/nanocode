@@ -177,14 +177,25 @@ python nanocode.py
 
 | 模块 | 作用 |
 |------|------|
-| `nanocode.py` | REPL、API 调用、agent 循环 |
-| `registry.py` | 注册和执行本地工具、skills、MCP 工具 |
+| `nanocode.py` | 薄入口：组装依赖、启动 REPL |
+| `agent_loop.py` | agent 内层循环、工具批处理 |
+| `api_client.py` | Anthropic / OpenRouter API 调用 |
+| `cli_ui.py` | 终端输出与状态摘要 |
+| `commands.py` | 斜杠命令注册与处理 |
+| `registry.py` | 工具注册与 backend 委派 |
+| `tool_backends.py` | builtin / skill / MCP 执行后端 |
+| `tool_spec.py` | `Tool`、`Param`、`HookBinding` 定义 |
+| `result_types.py` | 统一 `ToolResult` 协议 |
+| `errors.py` | `ToolError` / `FatalError` / `RetryableError` |
+| `fs_utils.py` | `safe_read` / `safe_write` 等文件 I/O |
+| `tool_types.py` | 兼容 re-export 层 |
+| `tools_builtin.py` | 内置工具定义（`make_builtin_tools(store)`） |
 | `skills.py` | skills 发现、列表、加载和系统提示词 |
-| `hooks.py` | hooks 执行与事件归一化 |
+| `hooks.py` | hooks 执行与声明式事件路由 |
 | `mcp_client.py` | MCP stdio / HTTP 客户端 |
 | `mcp_manager.py` | 多 MCP server 管理 |
+| `snapshots.py` | 变更快照（undo/diff 基线） |
 | `config/` | Cursor / Claude Code / Codex 配置适配器 |
-| `tools_builtin.py` | 内置文件和 shell 工具 |
 
 ## 示例
 

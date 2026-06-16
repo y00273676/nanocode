@@ -1,10 +1,11 @@
+import json
 import os
 import tempfile
 import unittest
 
 from patch_utils import apply_unified_patch, unified_diff
 from registry import make_registry
-from snapshots import SnapshotStore, set_store
+from snapshots import SnapshotStore
 
 
 class TestPatchUtils(unittest.TestCase):
@@ -30,8 +31,12 @@ class TestSnapshots(unittest.TestCase):
         with open(self.path, "w", encoding="utf-8") as f:
             f.write("before\n")
         self.store = SnapshotStore()
-        set_store(self.store)
-        self.registry = make_registry()
+        self.registry = make_registry(store=self.store)
+        self.old_cwd = os.getcwd()
+        os.chdir(self.tmp)
+
+    def tearDown(self):
+        os.chdir(self.old_cwd)
 
     def test_undo_restores_file(self):
         self.store.begin_batch()

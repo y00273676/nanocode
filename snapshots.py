@@ -5,6 +5,22 @@ from __future__ import annotations
 import os
 import subprocess
 import threading
+from typing import Protocol
+
+from result_types import ToolResult
+
+
+class SnapshotRecorder(Protocol):
+    """快照记录抽象，供工具与 agent 循环注入。"""
+
+    def begin_batch(self) -> None: ...
+    def commit_batch(self) -> None: ...
+    def discard_batch(self) -> None: ...
+    def record_file(self, path: str) -> None: ...
+    def record_bash(self, cmd: str) -> None: ...
+    def undo(self) -> ToolResult: ...
+    def baseline(self, path: str): ...
+    def clear(self) -> None: ...
 
 
 class SnapshotStore:
@@ -66,7 +82,7 @@ class SnapshotStore:
         with self._lock:
             if self._pending_files is None:
                 self._pending_files = {}
-        if self._git_available():
+        if _git_available():
             result = subprocess.run(
                 ["git", "stash", "push", "-u", "-m", "nanocode-undo"],
                 capture_output=True,
@@ -76,16 +92,17 @@ class SnapshotStore:
                 with self._lock:
                     self._pending_git_stash = True
 
-    def undo(self) -> str:
+    def undo(self) -> ToolResult:
         with self._lock:
             if not self._stack:
-                return "error: nothing to undo"
+                return ToolResult.fatal("nothing_to_undo", "nothing to undo")
             entry = self._stack.pop()
 
         if entry.get("git_stash"):
             result = subprocess.run(["git", "stash", "pop"], capture_output=True, text=True)
             if result.returncode != 0:
-                return f"error: git stash pop failed: {result.stderr.strip() or result.stdout.strip()}"
+                msg = result.stderr.strip() or result.stdout.strip()
+                return ToolResult.fatal("git_undo_failed", f"git stash pop failed: {msg}")
 
         restored: list[str] = []
         for path, content in entry.get("files", {}).items():
@@ -101,10 +118,10 @@ class SnapshotStore:
                 self._baselines[path] = content
 
         if not restored and entry.get("git_stash"):
-            return "ok: restored git stash"
+            return ToolResult.success("ok: restored git stash")
         if not restored:
-            return "ok"
-        return "ok: restored " + ", ".join(restored)
+            return ToolResult.success("ok")
+        return ToolResult.success("ok: restored " + ", ".join(restored))
 
     def baseline(self, path: str) -> str | None | _BaselineMissing:
         abs_path = os.path.abspath(path)
@@ -124,6 +141,7 @@ _store: SnapshotStore | None = None
 
 
 def get_store() -> SnapshotStore:
+    """兼容层：新代码应通过依赖注入获取 store。"""
     global _store
     if _store is None:
         _store = SnapshotStore()
