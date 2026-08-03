@@ -51,7 +51,7 @@ def parse_frontmatter(content: str) -> tuple[dict[str, str], str]:
             continue
         key, val = line.split(":", 1)
         meta[key.strip()] = val.strip().strip("\"'")
-    body = content[end + 4:].lstrip("\n")
+    body = content[end + 4 :].lstrip("\n")
     return meta, body
 
 
@@ -110,7 +110,9 @@ def normalize_event_name(external: str) -> str:
     return EVENT_MAP.get(external.lower().replace("_", ""), external.lower())
 
 
-def _hook_from_entry(entry: dict, event: str, source: str, cwd: str) -> NormalizedHook | None:
+def _hook_from_entry(
+    entry: dict, event: str, source: str, cwd: str
+) -> NormalizedHook | None:
     """把一条原始 hook 配置转换成我们统一的 dataclass。"""
     command = entry.get("command")
     if not command:
@@ -183,6 +185,8 @@ def parse_mcp_servers_json(data: dict, source: str) -> list[NormalizedMCPServer]
                 args=list(cfg.get("args") or []),
                 env={k: str(v) for k, v in (cfg.get("env") or {}).items()},
                 url=cfg.get("url"),
+                headers={k: str(v) for k, v in (cfg.get("headers") or {}).items()},
+                timeout=float(cfg.get("timeout") or 30),
                 source=source,
             )
         )

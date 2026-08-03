@@ -8,15 +8,139 @@ from __future__ import annotations
 
 import json
 import os
+import queue
+import selectors
 import urllib.error
 import urllib.request
 import subprocess
 import threading
-from typing import Protocol
+import time
+from typing import Callable, Protocol
 
 from config.normalize import NormalizedMCPServer
+from errors import FatalError
+from result_types import ToolResult
+from sandbox import SandboxPolicy
 
 MCP_PROTOCOL_VERSION = os.environ.get("MCP_PROTOCOL_VERSION", "2025-06-18")
+NANOCODE_VERSION = "0.2.0"
+_MCP_FALLBACK_JSON_MAX_CHARS = 4096
+_ANTHROPIC_IMAGE_MIME_TYPES = frozenset(
+    {"image/jpeg", "image/png", "image/gif", "image/webp"}
+)
+
+
+def _bounded_mcp_block_json(block: object) -> str:
+    """把不支持的 MCP 块编码成有界的 JSON 文本。"""
+    kind = block.get("type", "unknown") if isinstance(block, dict) else "unknown"
+    try:
+        encoded = json.dumps(
+            block,
+            ensure_ascii=False,
+            sort_keys=True,
+            separators=(",", ":"),
+        )
+    except (TypeError, ValueError):
+        encoded = json.dumps(
+            {"type": kind, "repr": repr(block)},
+            ensure_ascii=False,
+            sort_keys=True,
+            separators=(",", ":"),
+        )
+    if len(encoded) <= _MCP_FALLBACK_JSON_MAX_CHARS:
+        return encoded
+
+    prefix_length = _MCP_FALLBACK_JSON_MAX_CHARS // 2
+    while True:
+        bounded = json.dumps(
+            {
+                "type": kind,
+                "truncated": True,
+                "original_chars": len(encoded),
+                "json_prefix": encoded[:prefix_length],
+            },
+            ensure_ascii=False,
+            sort_keys=True,
+            separators=(",", ":"),
+        )
+        if len(bounded) <= _MCP_FALLBACK_JSON_MAX_CHARS or prefix_length == 0:
+            return bounded
+        prefix_length //= 2
+
+
+def _mcp_content_to_message_blocks(content: object) -> list[dict] | None:
+    """把 MCP 内容块转换为 Anthropic Messages API 可接受的块。"""
+    if not isinstance(content, list):
+        return None
+
+    converted: list[dict] = []
+    for block in content:
+        if isinstance(block, dict) and block.get("type") == "text":
+            text = block.get("text")
+            if isinstance(text, str):
+                converted.append({"type": "text", "text": text})
+                continue
+
+        if isinstance(block, dict) and block.get("type") == "image":
+            data = block.get("data")
+            mime_type = block.get("mimeType")
+            normalized_mime_type = (
+                mime_type.lower() if isinstance(mime_type, str) else ""
+            )
+            if (
+                isinstance(data, str)
+                and normalized_mime_type in _ANTHROPIC_IMAGE_MIME_TYPES
+            ):
+                converted.append(
+                    {
+                        "type": "image",
+                        "source": {
+                            "type": "base64",
+                            "media_type": normalized_mime_type,
+                            "data": data,
+                        },
+                    }
+                )
+                continue
+
+        if isinstance(block, dict) and block.get("type") == "resource":
+            resource = block.get("resource")
+            if isinstance(resource, dict) and isinstance(resource.get("text"), str):
+                resource_text = {
+                    "type": "resource",
+                    "uri": resource.get("uri", ""),
+                    "text": resource["text"],
+                }
+                if resource.get("mimeType") is not None:
+                    resource_text["mimeType"] = resource["mimeType"]
+                converted.append(
+                    {
+                        "type": "text",
+                        "text": json.dumps(
+                            resource_text,
+                            ensure_ascii=False,
+                            separators=(",", ":"),
+                        ),
+                    }
+                )
+                continue
+
+        converted.append(
+            {
+                "type": "text",
+                "text": _bounded_mcp_block_json(block),
+            }
+        )
+    return converted
+
+
+def _initialize_params() -> dict:
+    """构造 MCP initialize 请求参数。"""
+    return {
+        "protocolVersion": MCP_PROTOCOL_VERSION,
+        "capabilities": {},
+        "clientInfo": {"name": "nanocode", "version": NANOCODE_VERSION},
+    }
 
 
 class MCPTransport(Protocol):
@@ -38,24 +162,45 @@ class StdioTransport:
     它们用换行分隔的 JSON 通信，所以只靠普通管道就能支持。
     """
 
-    def __init__(self, command: str, args: list[str], env: dict[str, str]):
+    def __init__(
+        self,
+        command: str,
+        args: list[str],
+        env: dict[str, str],
+        sandbox: SandboxPolicy | None = None,
+        timeout: float = 30.0,
+        notification_handler: Callable[[str, dict], None] | None = None,
+    ):
         self._command = command
         self._args = args
         self._env = env
+        self._sandbox = sandbox
+        self._timeout = timeout
+        self._notification_handler = notification_handler
         self._proc: subprocess.Popen | None = None
         self._lock = threading.Lock()
         self._next_id = 0
+        self._stderr_lines: list[str] = []
+        self._stderr_thread: threading.Thread | None = None
 
     def start(self) -> None:
         full_env = {**os.environ, **self._env}
-        self._proc = subprocess.Popen(
-            [self._command, *self._args],
-            stdin=subprocess.PIPE,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            text=True,
-            env=full_env,
+        popen_kwargs = {
+            "stdin": subprocess.PIPE,
+            "stdout": subprocess.PIPE,
+            "stderr": subprocess.PIPE,
+            "text": True,
+            "env": full_env,
+        }
+        if self._sandbox:
+            popen_kwargs.update(self._sandbox.child_process_kwargs(env=full_env))
+        self._proc = subprocess.Popen([self._command, *self._args], **popen_kwargs)
+        self._stderr_thread = threading.Thread(
+            target=self._drain_stderr,
+            name="nanocode-mcp-stderr",
+            daemon=True,
         )
+        self._stderr_thread.start()
 
     def request(self, method: str, params: dict) -> dict:
         if not self._proc or not self._proc.stdin or not self._proc.stdout:
@@ -66,15 +211,24 @@ class StdioTransport:
         with self._lock:
             self._proc.stdin.write(json.dumps(msg) + "\n")
             self._proc.stdin.flush()
+            deadline = time.monotonic() + self._timeout
             while True:
-                line = self._proc.stdout.readline()
+                line = self._readline_with_timeout(
+                    max(0.0, deadline - time.monotonic())
+                )
                 if not line:
-                    raise RuntimeError("MCP server closed stdout")
-                data = json.loads(line)
+                    raise RuntimeError(self._stderr_message("MCP server closed stdout"))
+                try:
+                    data = json.loads(line)
+                except json.JSONDecodeError as err:
+                    raise RuntimeError(
+                        f"MCP returned invalid JSON: {line[:200]}"
+                    ) from err
                 if data.get("id") == req_id:
                     if "error" in data:
                         raise RuntimeError(data["error"])
                     return data.get("result", {})
+                self._handle_notification(data)
 
     def notify(self, method: str, params: dict) -> None:
         if not self._proc or not self._proc.stdin:
@@ -85,13 +239,81 @@ class StdioTransport:
             self._proc.stdin.flush()
 
     def shutdown(self) -> None:
-        if self._proc and self._proc.poll() is None:
+        proc = self._proc
+        if proc and proc.poll() is None:
             try:
-                self._proc.terminate()
-                self._proc.wait(timeout=3)
+                proc.terminate()
+                proc.wait(timeout=3)
             except subprocess.TimeoutExpired:
-                self._proc.kill()
+                proc.kill()
+                proc.wait()
+        if self._stderr_thread:
+            self._stderr_thread.join(timeout=1)
+            self._stderr_thread = None
+        if proc:
+            for stream in (proc.stdin, proc.stdout, proc.stderr):
+                if stream:
+                    stream.close()
         self._proc = None
+
+    @property
+    def stderr(self) -> str:
+        """返回 MCP stderr 的有界诊断内容。"""
+        return "".join(self._stderr_lines)
+
+    def _drain_stderr(self) -> None:
+        if not self._proc or not self._proc.stderr:
+            return
+        for line in self._proc.stderr:
+            if len(self._stderr_lines) < 200:
+                self._stderr_lines.append(line)
+
+    def _readline_with_timeout(self, timeout: float) -> str:
+        if not self._proc or not self._proc.stdout:
+            raise RuntimeError("MCP process not running")
+        if timeout <= 0:
+            raise TimeoutError(f"MCP request timed out after {self._timeout}s")
+
+        if os.name == "posix":
+            try:
+                with selectors.DefaultSelector() as selector:
+                    selector.register(self._proc.stdout, selectors.EVENT_READ)
+                    if not selector.select(timeout):
+                        raise TimeoutError(
+                            f"MCP request timed out after {self._timeout}s"
+                        )
+                    return self._proc.stdout.readline()
+            except TimeoutError:
+                raise
+            except (OSError, ValueError):
+                pass
+
+        # Windows pipes 不支持 selector，使用一次性读取线程作为兼容后备。
+        lines: queue.Queue[str] = queue.Queue(maxsize=1)
+
+        def read_line() -> None:
+            try:
+                lines.put(self._proc.stdout.readline())
+            except Exception as err:
+                lines.put(f"__NANOCODE_READ_ERROR__:{err}")
+
+        threading.Thread(target=read_line, daemon=True).start()
+        try:
+            line = lines.get(timeout=timeout)
+        except queue.Empty as err:
+            raise TimeoutError(f"MCP request timed out after {self._timeout}s") from err
+        if line.startswith("__NANOCODE_READ_ERROR__:"):
+            raise RuntimeError(line)
+        return line
+
+    def _handle_notification(self, data: dict) -> None:
+        method = data.get("method")
+        if method and self._notification_handler:
+            self._notification_handler(method, data.get("params") or {})
+
+    def _stderr_message(self, default: str) -> str:
+        details = self.stderr.strip()
+        return f"{default}: {details[:500]}" if details else default
 
 
 class HTTPTransport:
@@ -101,9 +323,19 @@ class HTTPTransport:
     这样后续请求才能继续接在同一个服务端状态上。
     """
 
-    def __init__(self, url: str, protocol_version: str = MCP_PROTOCOL_VERSION):
+    def __init__(
+        self,
+        url: str,
+        protocol_version: str = MCP_PROTOCOL_VERSION,
+        headers: dict[str, str] | None = None,
+        timeout: float = 30.0,
+        notification_handler: Callable[[str, dict], None] | None = None,
+    ):
         self._url = url
         self._protocol_version = protocol_version
+        self._headers = dict(headers or {})
+        self._timeout = timeout
+        self._notification_handler = notification_handler
         self._session_id: str | None = None
         self._next_id = 0
         self._last_response_headers: dict[str, str] = {}
@@ -113,18 +345,25 @@ class HTTPTransport:
         req_id = self._next_id
         body = {"jsonrpc": "2.0", "id": req_id, "method": method, "params": params}
         response = self._post(body)
-        content_type = response.headers.get_content_type()
-        if content_type == "text/event-stream":
-            return self._read_sse(response, req_id)
-        return self._read_json(response)
+        try:
+            content_type = response.headers.get_content_type()
+            if content_type == "text/event-stream":
+                return self._read_sse(response, req_id)
+            return self._read_json(response)
+        finally:
+            response.close()
 
     def notify(self, method: str, params: dict) -> None:
         body = {"jsonrpc": "2.0", "method": method, "params": params}
+        response = None
         try:
-            self._post(body)
+            response = self._post(body)
         except RuntimeError:
             # 这是尽力而为的通知；有些无状态服务器会直接拒绝它。
             pass
+        finally:
+            if response is not None:
+                response.close()
 
     def delete_session(self) -> None:
         """尽力清理基于 session 的 HTTP 服务状态。"""
@@ -133,13 +372,15 @@ class HTTPTransport:
         request = urllib.request.Request(
             self._url,
             headers={
+                **self._headers,
                 "Mcp-Session-Id": self._session_id,
                 "MCP-Protocol-Version": self._protocol_version,
             },
             method="DELETE",
         )
         try:
-            urllib.request.urlopen(request)
+            with urllib.request.urlopen(request, timeout=self._timeout):
+                pass
         except Exception:
             pass
 
@@ -161,6 +402,7 @@ class HTTPTransport:
     def _post(self, body: dict, *, include_session: bool = True):
         """发送 POST 请求，并保留最新的响应头。"""
         headers = {
+            **self._headers,
             "Content-Type": "application/json",
             "Accept": "application/json, text/event-stream",
             "MCP-Protocol-Version": self._protocol_version,
@@ -174,11 +416,28 @@ class HTTPTransport:
             method="POST",
         )
         try:
-            response = urllib.request.urlopen(request)
+            response = urllib.request.urlopen(request, timeout=self._timeout)
         except urllib.error.HTTPError as err:
-            raise RuntimeError(f"MCP HTTP: {err.code} {err.reason}") from err
-        self._last_response_headers = dict(response.headers.items())
-        session_id = self._last_response_headers.get("Mcp-Session-Id")
+            message = f"MCP HTTP: {err.code} {err.reason}"
+            try:
+                err.close()
+            except Exception:
+                # 关闭失败不能覆盖原始 HTTP 错误信息。
+                pass
+            raise RuntimeError(message) from err
+        try:
+            self._last_response_headers = dict(response.headers.items())
+            session_id = next(
+                (
+                    value
+                    for name, value in self._last_response_headers.items()
+                    if name.lower() == "mcp-session-id"
+                ),
+                None,
+            )
+        except Exception:
+            response.close()
+            raise
         if session_id:
             self._session_id = session_id
         return response
@@ -213,6 +472,9 @@ class HTTPTransport:
                     if "error" in data:
                         raise RuntimeError(data["error"])
                     return data.get("result", {})
+                method = data.get("method")
+                if method and self._notification_handler:
+                    self._notification_handler(method, data.get("params") or {})
                 continue
             if line.startswith("data:"):
                 event_data.append(line[5:].lstrip())
@@ -225,10 +487,14 @@ class MCPClient:
     传输细节委托给 MCPTransport 实现，自己只关心协议层面的逻辑。
     """
 
-    def __init__(self, server: NormalizedMCPServer):
+    def __init__(
+        self, server: NormalizedMCPServer, sandbox: SandboxPolicy | None = None
+    ):
         self.server = server
+        self._sandbox = sandbox
         self._transport: MCPTransport | None = None
         self._tools: list[dict] = []
+        self._tools_dirty = False
 
     def start(self) -> None:
         """打开传输通道，并拉取服务器提供的工具列表。
@@ -244,41 +510,77 @@ class MCPClient:
             raise ValueError(f"MCP server {self.server.name} has no command or url")
 
     def _start_stdio(self) -> None:
-        transport = StdioTransport(self.server.command, self.server.args, self.server.env)
-        transport.start()
-        transport.request(
-            "initialize",
-            {
-                "protocolVersion": MCP_PROTOCOL_VERSION,
-                "capabilities": {},
-                "clientInfo": {"name": "nanocode", "version": "0.1.0"},
-            },
+        if self._sandbox:
+            self._sandbox.check_command(
+                " ".join([self.server.command or "", *self.server.args])
+            )
+        transport = StdioTransport(
+            self.server.command,
+            self.server.args,
+            self.server.env,
+            sandbox=self._sandbox,
+            timeout=self.server.timeout,
+            notification_handler=self._handle_notification,
         )
-        transport.notify("notifications/initialized", {})
-        listed = transport.request("tools/list", {})
-        self._transport = transport
-        self._tools = listed.get("tools", [])
+        try:
+            transport.start()
+            transport.request("initialize", _initialize_params())
+            transport.notify("notifications/initialized", {})
+            self._transport = transport
+            self._tools = self._list_tools(transport)
+        except Exception:
+            transport.shutdown()
+            raise
 
     def _start_http(self) -> None:
-        transport = HTTPTransport(self.server.url)
-        init_result = transport.request(
-            "initialize",
-            {
-                "protocolVersion": MCP_PROTOCOL_VERSION,
-                "capabilities": {},
-                "clientInfo": {"name": "nanocode", "version": "0.1.0"},
-            },
+        if self._sandbox:
+            self._sandbox.check_network(self.server.url or "")
+        transport = HTTPTransport(
+            self.server.url,
+            headers=self.server.headers,
+            timeout=self.server.timeout,
+            notification_handler=self._handle_notification,
         )
-        transport.protocol_version = init_result.get("protocolVersion", MCP_PROTOCOL_VERSION)
-        transport.notify("notifications/initialized", {})
-        listed = transport.request("tools/list", {})
-        self._transport = transport
-        self._tools = listed.get("tools", [])
+        try:
+            init_result = transport.request("initialize", _initialize_params())
+            transport.protocol_version = init_result.get(
+                "protocolVersion", MCP_PROTOCOL_VERSION
+            )
+            transport.notify("notifications/initialized", {})
+            self._transport = transport
+            self._tools = self._list_tools(transport)
+        except Exception:
+            transport.shutdown()
+            raise
 
     def shutdown(self) -> None:
         if self._transport:
             self._transport.shutdown()
         self._transport = None
+
+    def refresh_tools(self) -> bool:
+        """在收到 tools/list_changed 后刷新工具列表。"""
+        if not self._tools_dirty or not self._transport:
+            return False
+        self._tools = self._list_tools(self._transport)
+        self._tools_dirty = False
+        return True
+
+    def _list_tools(self, transport: MCPTransport) -> list[dict]:
+        tools: list[dict] = []
+        cursor: str | None = None
+        while True:
+            params = {"cursor": cursor} if cursor else {}
+            page = transport.request("tools/list", params)
+            tools.extend(page.get("tools", []))
+            next_cursor = page.get("nextCursor")
+            if not next_cursor or next_cursor == cursor:
+                return tools
+            cursor = next_cursor
+
+    def _handle_notification(self, method: str, _params: dict) -> None:
+        if method in {"notifications/tools/list_changed", "tools/list_changed"}:
+            self._tools_dirty = True
 
     @property
     def tools(self) -> list[dict]:
@@ -287,7 +589,7 @@ class MCPClient:
     def qualified_name(self, tool_name: str) -> str:
         return f"mcp__{self.server.name}__{tool_name}"
 
-    def call_tool(self, qualified_name: str, arguments: dict) -> str:
+    def call_tool_result(self, qualified_name: str, arguments: dict) -> ToolResult:
         """调用一个 MCP 工具，并把结果整理成 agent 循环可用的文本。
 
         MCP 工具有时会返回更丰富的内容块，但我们的 agent 循环大多只
@@ -295,15 +597,36 @@ class MCPClient:
         """
         if not self._transport:
             raise RuntimeError("MCP client not started")
+        self.refresh_tools()
         prefix = f"mcp__{self.server.name}__"
         if not qualified_name.startswith(prefix):
             raise ValueError(f"unknown MCP tool: {qualified_name}")
-        tool_name = qualified_name[len(prefix):]
-        result = self._transport.request("tools/call", {"name": tool_name, "arguments": arguments})
+        tool_name = qualified_name[len(prefix) :]
+        result = self._transport.request(
+            "tools/call", {"name": tool_name, "arguments": arguments}
+        )
         content = result.get("content", [])
-        texts = [block.get("text", "") for block in content if block.get("type") == "text"]
-        if texts:
-            return "\n".join(texts)
+        texts = [
+            block.get("text", "") for block in content if block.get("type") == "text"
+        ]
+        message_blocks = _mcp_content_to_message_blocks(content)
         if result.get("isError"):
-            return f"error: {result}"
-        return json.dumps(result)
+            message = (
+                "\n".join(texts) if texts else json.dumps(result, ensure_ascii=False)
+            )
+            return ToolResult.fatal(
+                "mcp_tool_error",
+                message,
+                content_blocks=message_blocks,
+            )
+        return ToolResult.success(
+            "\n".join(texts) if texts else json.dumps(result, ensure_ascii=False),
+            content_blocks=message_blocks,
+        )
+
+    def call_tool(self, qualified_name: str, arguments: dict) -> str:
+        """兼容旧调用方，失败时抛出结构化 MCP 异常。"""
+        result = self.call_tool_result(qualified_name, arguments)
+        if result.is_failure():
+            raise FatalError(result.content, error_type=result.error_type)
+        return result.to_model_text()

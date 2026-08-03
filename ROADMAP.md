@@ -1,101 +1,94 @@
-# Roadmap
+# Roadmap 2.0
 
-nanocode 的目标是做一个足够小、足够清楚、能自己继续迭代自己的 agent 核心。以下路线图按**依赖顺序**排列：先能活，再能想，最后跑得快。
-
-每个阶段独立交付价值——做完 Phase 1 就是一个更可靠的 agent，做完 Phase 2 就是一个能处理复杂任务的 agent，做完 Phase 3 就是一个更快的 agent。
+nanocode 已完成 MVP 阶段的记忆压缩、错误重试、规划提示、工具并行和文件快照。
+下一阶段的目标不是扩大功能面，而是让这个极简 agent 的执行内核可信、可恢复、可验证。
 
 ---
 
-## Phase 1: 可靠性地基
+## Phase 0：安全与正确性补洞（已完成）
 
-记忆 + 容错。这两件事互不依赖，但都是后续一切的前提，放同一阶段并行推进。
+- [x] 未设置 `NANOCODE_TRUST_HOOKS=1` 时完全禁止 hook 执行
+- [x] MCP 工具注册时保留服务端原始 `inputSchema`
+- [x] MCP `isError` 转换为结构化失败
+- [x] bash 使用真实墙钟超时并终止整个进程组
+- [x] bash 输出限制为 100k 字符
+- [x] 只有显式标记为 `parallel_safe` 的连续工具批次可以并行
+- [x] write/edit/patch/bash/undo/MCP 按模型给出的顺序串行执行
+- [x] bash 不再通过 `git stash` 制造不可控的 undo
+- [x] 增加上述行为的回归测试
 
-没有记忆管理，planning 的计划会随上下文溢出丢失；没有容错，并行调用一个失败就全崩。
+### 行为边界
 
-### 记忆层
+`undo` 只保证回退 nanocode 通过 write/edit/patch 记录的文件修改。shell 命令可能产生任意副作用，
+系统不会再用隐藏用户工作区改动的方式假装这些副作用可以安全撤销。
 
-- **sliding window**：messages 超过阈值时，把最早的 N 轮对话压缩成一条摘要消息，再删掉原文
-- **摘要机制**：窗口触发压缩时，保留最近 K 轮完整对话 + 更早的只留 tool_use/tool_result 的关键结果；或者额外调一次 LLM 做摘要
-- **token budget 感知**：`call_api` 之前估算当前 messages 的 token 量，接近模型上限时主动触发压缩
+### 附加能力：可选沙箱
 
-### 容错
+- [x] 工作区路径限制和符号链接越界防护
+- [x] Shell 风险策略、超时、输出和 POSIX 资源限制
+- [x] hooks/MCP stdio 子进程复用沙箱策略
+- [x] strict 模式下拒绝远程 HTTP MCP 和明显网络命令
 
-- **错误分类**：区分 `RetryableError`（网络超时、5xx、rate limit）和 `FatalError`（权限拒绝、语法错误、tool 不存在）
-- **自动重试**：可重试错误指数退避重试，最多 3 次，重试次数写入 tool_result 让模型知道
-- **结构化报错**：不可重试错误返回结构化信息（不是裸字符串），包含错误类型和建议的替代动作
+沙箱目前是标准库级策略控制，不替代操作系统级隔离。
+
+---
+
+## Phase 1：稳定的执行内核
+
+- [x] `ToolResult` 在 backend 到 agent loop 之间保持结构化，最后一步才序列化
+- [x] tool result 使用 Messages API 的失败标记
+- [x] 执行前统一校验 required、类型和默认参数
+- [x] 扩展工具副作用元数据，描述读写路径和外部影响
+- [x] 文件 batch 执行失败时自动恢复，而不只丢弃快照
+- [x] bash 返回明确的退出码、超时和截断状态
+- [x] 提供正式的 `/undo`、`/diff`、`/status` 命令
 
 ### 验收标准
 
-- 20+ 轮的 coding 会话不崩溃、不超 token 限制
-- 断网 10 秒后恢复，agent 自动重试而不是挂掉
-- 不存在的 tool 调用返回清晰的 "tool not found" 而非泛化 error
+- 所有失败可以区分参数、权限、执行、超时和外部服务错误
+- 失败的文件修改 batch 不留下半成品
+- 工具调度测试覆盖并行读、串行写和读写混合顺序
 
 ---
 
-## Phase 2: 规划能力
+## Phase 2：MCP 与模型接口可靠化
 
-依赖 Phase 1：规划需要记忆来保持计划在上下文中，需要容错来在步骤失败时调整计划。
-
-### 核心交付物
-
-- **plan-first prompt**：当用户输入是复杂任务时，注入一个提示让模型先输出结构化计划（step 1-5），再开始执行
-- **计划追踪**：执行过程中每一步对照计划消息，完成一步标记一步，失败时重新规划
-- **不做独立模块**：规划就是 prompt engineering + 执行循环里的一点状态追踪。计划就是 messages 里的一条特殊消息，模型自己读写
+- [x] MCP stdio 请求超时、stderr drain 和异常启动清理
+- [x] HTTP 请求超时、认证 header 和 session 生命周期
+- [x] 支持 `tools/list` 分页及工具列表变化通知
+- [x] 保留 MCP 富内容块，不只提取 text
+- [x] 用本地 fixture server 覆盖 stdio/HTTP 集成测试
+- [x] 抽出 `ModelProvider` 协议，移除 import-time 全局配置
+- [x] 增加流式输出和 usage 统计
 
 ### 验收标准
 
-- 给 agent 一个 5 步任务（如"创建项目、写测试、运行测试、修复失败测试、提交"），能按计划走完而不是中途跳步
-- 某一步失败时，agent 回看计划并调整，而不是从零开始
+- MCP server 崩溃不会卡死主进程
+- provider 可以在测试中完整注入
+- 模型文本可以流式显示
 
 ---
 
-## Phase 3: 效率与体验
+## Phase 3：任务状态与上下文管理
 
-依赖 Phase 1 + Phase 2：并行调用需要容错支撑，undo 需要状态追踪。
-
-### 并行 tool use
-
-- `call_api` 启用 parallel tool use
-- 消息处理循环改为：收集所有 tool_use block，并行执行，一次性追加所有 tool_result
-- 先全部并行，让模型自己决定调用顺序
-
-### undo 工具
-
-- 每次 write/edit/bash 执行前，记录变更快照（文件原内容 / git diff）
-- `undo` 回退到上一个快照
-- 快照存内存，和 messages 生命周期一致
-
-### diff / patch 工具
-
-- `diff(path)` 返回文件相对于最近一次 write/edit 前的差异
-- `patch(path, hunks)` 接受 unified diff 格式的补丁——比 edit 的 old/new 字符串匹配更可靠
+- [x] 用 dataclass 维护 active/completed/abandoned 计划状态
+- [x] 上下文压缩依据完整 token 预算，而不是固定轮数
+- [x] 摘要固定保留用户约束、修改文件、测试结果、关键决策和剩余步骤
+- [x] 支持会话保存、恢复和崩溃恢复
+- [x] 增加 `/plan` 和 `/compact`
 
 ### 验收标准
 
-- agent 一次 API 调用能同时读 3 个文件（而非 3 轮串行）
-- `undo` 能回退最近一次文件修改
-- `patch` 能正确应用多 hunk 补丁
+- 50+ 轮任务仍能准确说明当前计划、已修改文件和剩余工作
 
 ---
 
-## 依赖关系
+## Phase 4：评测与发布工程
 
-```
-Phase 1 (可靠性)     Phase 2 (规划)      Phase 3 (效率)
-  记忆 ──────────────> 保持计划在上下文中
-  容错 ──────────────> 步骤失败时调整计划 ──> 并行调用失败可恢复
-                                             undo 依赖状态追踪
-```
+- [x] 建立跨文件修改、测试修复、超时、MCP 断连、冲突写入和压缩场景
+- [x] 记录完成率、工具轮数、失败恢复率和 token 使用
+- [x] CI 覆盖支持的 Python 版本
+- [x] 增加 `pyproject.toml`、版本号和可安装 CLI
+- [x] 日志支持 JSONL trace，并默认隐藏密钥和敏感环境变量
 
-倒过来不行：先做并行但没容错，一个并行调用失败整组不可靠；先做规划但没记忆，计划超出上下文就丢了。
-
----
-
-## 不在本路线图内
-
-以下能力在 README 中已提及，但属于更远的未来，不在当前 3 phase 范围：
-
-- 更全的 MCP 能力面（resources、prompts、订阅）
-- 更严格的权限层和审计
-- 更稳的测试矩阵和真实集成回归
-- 长期记忆和文件索引（超出 Phase 1 的 sliding window 范畴）
+在 Phase 1–2 完成前，暂缓子 agent、向量数据库、GUI 和更多内置工具。

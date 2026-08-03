@@ -24,6 +24,7 @@ from tool_spec import (
     TOOL_CATEGORY_SKILL,
     HookBinding,
     Param,
+    SideEffectMetadata,
     Tool,
 )
 
@@ -35,6 +36,7 @@ __all__ = [
     "HookBinding",
     "Param",
     "RetryableError",
+    "SideEffectMetadata",
     "TOOL_CATEGORY_FILE",
     "TOOL_CATEGORY_MCP",
     "TOOL_CATEGORY_READ",

@@ -5,8 +5,9 @@ from __future__ import annotations
 import os
 import re
 
-from api_client import MODEL, OPENROUTER_KEY
 from mcp_manager import MCPManager
+from model_provider import ModelProvider
+from sandbox import SandboxPolicy
 from theme import BOLD, DIM, GREEN, RED, RESET
 
 
@@ -30,16 +31,37 @@ def print_tool_result(tool_name: str, tool_args: dict, result: str) -> None:
     print(f"  {DIM}⎿  {preview}{RESET}")
 
 
-def print_status(cfg, mcp: MCPManager | None, mcp_errors: list[str]) -> None:
+def print_status(
+    cfg,
+    mcp: MCPManager | None,
+    mcp_errors: list[str],
+    sandbox: SandboxPolicy | None = None,
+    provider: ModelProvider | None = None,
+    metrics=None,
+) -> None:
     providers = ", ".join(cfg.providers)
     mcp_count = len(mcp.server_names) if mcp else 0
+    model = provider.model if provider else os.environ.get("MODEL", "default")
+    provider_name = (
+        "OpenRouter"
+        if provider and getattr(provider, "openrouter", False)
+        else "Anthropic"
+    )
     print(
-        f"{BOLD}nanocode{RESET} | {DIM}{MODEL} ({'OpenRouter' if OPENROUTER_KEY else 'Anthropic'}) | "
-        f"{os.getcwd()}{RESET}"
+        f"{BOLD}nanocode{RESET} | {DIM}{model} ({provider_name}) | {os.getcwd()}{RESET}"
     )
     print(
         f"{DIM}providers: {providers} | skills: {len(cfg.skills)} | "
-        f"hooks: {len(cfg.hooks)} | mcp: {mcp_count}{RESET}\n"
+        f"hooks: {len(cfg.hooks)} | mcp: {mcp_count} | "
+        f"sandbox: {(sandbox.mode if sandbox else 'off')}{RESET}\n"
     )
+    if provider:
+        usage = provider.usage
+        print(
+            f"{DIM}usage: requests={usage.requests} input={usage.input_tokens} "
+            f"output={usage.output_tokens}{RESET}"
+        )
+    if metrics:
+        print(f"{DIM}metrics: {metrics.summary()}{RESET}")
     for err in mcp_errors:
         print(f"{RED}⏺ MCP {err}{RESET}")

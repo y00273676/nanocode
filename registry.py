@@ -6,10 +6,28 @@ from hooks import HookRunner
 from mcp_manager import MCPManager
 from config.normalize import NormalizedSkill
 from retry import retry_with_backoff
-from result_types import ToolResult, format_fatal_result, format_tool_error
+from result_types import (
+    ToolResult,
+    format_fatal_result,
+    format_tool_error,
+    parse_tool_result_text,
+)
+from sandbox import SandboxPolicy
 from snapshots import SnapshotRecorder, SnapshotStore
-from tool_backends import BuiltinToolBackend, MCPToolBackend, SkillToolBackend, ToolBackend
-from tool_spec import BACKEND_MCP, BACKEND_SKILL, HookBinding, Param, Tool
+from tool_backends import (
+    BuiltinToolBackend,
+    MCPToolBackend,
+    SkillToolBackend,
+    ToolBackend,
+)
+from tool_spec import (
+    BACKEND_MCP,
+    BACKEND_SKILL,
+    HookBinding,
+    Param,
+    SideEffectMetadata,
+    Tool,
+)
 from errors import FatalError, RetryableError, ToolError
 from tools_builtin import make_builtin_tools
 
@@ -21,6 +39,7 @@ _SKILL_TOOLS: list[Tool] = [
         params=[],
         category="skill",
         backend_key=BACKEND_SKILL,
+        parallel_safe=True,
     ),
     Tool(
         name="load_skill",
@@ -30,6 +49,7 @@ _SKILL_TOOLS: list[Tool] = [
         ],
         category="skill",
         backend_key=BACKEND_SKILL,
+        parallel_safe=True,
     ),
 ]
 
@@ -40,6 +60,8 @@ class ToolRegistry:
     def __init__(self) -> None:
         self._tools: dict[str, Tool] = {}
         self._backends: list[ToolBackend] = []
+        self._mcp: MCPManager | None = None
+        self._mcp_tool_names: set[str] = set()
 
     def register(self, tool: Tool) -> None:
         self._tools[tool.name] = tool
@@ -62,41 +84,67 @@ class ToolRegistry:
     def register_mcp(self, mcp: MCPManager | None) -> None:
         if not mcp:
             return
+        self._mcp = mcp
+        self.refresh_mcp_tools()
+        self.add_backend(MCPToolBackend(mcp))
+
+    def refresh_mcp_tools(self) -> None:
+        """同步 MCP 动态工具，保留内置和 skill 工具。"""
+        if not self._mcp:
+            return
         mcp_hooks_before = [HookBinding("before_mcp")]
         mcp_hooks_after = [HookBinding("after_mcp")]
-        for schema in mcp.tool_schemas():
+        schemas = self._mcp.tool_schemas()
+        current_names = {schema["name"] for schema in schemas}
+        for name in self._mcp_tool_names - current_names:
+            tool = self._tools.get(name)
+            if tool and tool.backend_key == BACKEND_MCP:
+                del self._tools[name]
+        for schema in schemas:
             tool = Tool(
                 name=schema["name"],
                 description=schema["description"],
+                input_schema=schema["input_schema"],
                 category="mcp",
                 backend_key=BACKEND_MCP,
+                side_effects=SideEffectMetadata(external=True, network=True),
                 before_hooks=mcp_hooks_before,
                 after_hooks=mcp_hooks_after,
             )
             self.register(tool)
-        self.add_backend(MCPToolBackend(mcp))
+        self._mcp_tool_names = current_names
 
     def get(self, name: str) -> Tool | None:
         return self._tools.get(name)
 
     def schema(self) -> list[dict]:
+        self.refresh_mcp_tools()
         return [tool.schema() for tool in self._tools.values()]
 
-    def run(
+    def run_result(
         self,
         name: str,
         args: dict,
         *,
         hooks: HookRunner | None = None,
-    ) -> str:
+    ) -> ToolResult:
+        # 保留旧脚本和测试通过替换 registry.run 注入执行器的能力。
+        bound_run = object.__getattribute__(self, "run")
+        if getattr(bound_run, "__func__", None) is not ToolRegistry.run:
+            legacy = bound_run(name, args, hooks=hooks)
+            return (
+                legacy
+                if isinstance(legacy, ToolResult)
+                else parse_tool_result_text(legacy)
+            )
+
         tool = self._tools.get(name)
         if not tool:
-            result = format_fatal_result(
+            return format_fatal_result(
                 "tool_not_found",
                 f"Tool '{name}' does not exist",
                 "Use only tools from the provided schema",
             )
-            return result.to_model_text()
 
         if hooks:
             args, deny = hooks.before_tool(tool, args)
@@ -107,13 +155,14 @@ class ToolRegistry:
                     "Adjust the request or disable the hook",
                 )
                 hooks.after_tool(tool, args or {}, result.to_model_text())
-                return result.to_model_text()
+                return result
             if args is None:
                 result = format_fatal_result("hook_denied", "denied by hook")
                 hooks.after_tool(tool, {}, result.to_model_text())
-                return result.to_model_text()
+                return result
 
         try:
+            args = tool.validate_args(args)
             result = retry_with_backoff(lambda: self._execute(tool, args))
         except RetryableError as err:
             from result_types import format_retry_exhausted_result
@@ -128,7 +177,17 @@ class ToolRegistry:
 
         if hooks:
             hooks.after_tool(tool, args, result.to_model_text())
-        return result.to_model_text()
+        return result
+
+    def run(
+        self,
+        name: str,
+        args: dict,
+        *,
+        hooks: HookRunner | None = None,
+    ) -> str:
+        """执行工具并返回兼容旧调用方的模型文本。"""
+        return self.run_result(name, args, hooks=hooks).to_model_text()
 
     def _execute(self, tool: Tool, args: dict) -> ToolResult:
         for backend in self._backends:
@@ -148,11 +207,12 @@ def make_registry(
     mcp: MCPManager | None = None,
     skills: list[NormalizedSkill] | None = None,
     store: SnapshotRecorder | None = None,
+    sandbox: SandboxPolicy | None = None,
 ) -> ToolRegistry:
     """按我们希望模型看到的顺序，组装完整的工具注册表。"""
     snapshot_store = store if store is not None else SnapshotStore()
     registry = ToolRegistry()
-    registry.register_builtins(make_builtin_tools(snapshot_store))
+    registry.register_builtins(make_builtin_tools(snapshot_store, sandbox=sandbox))
     registry.register_skills(skills)
     registry.register_mcp(mcp)
     return registry

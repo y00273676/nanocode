@@ -3,14 +3,19 @@ from __future__ import annotations
 """Agent 循环与工具批处理。"""
 
 from concurrent.futures import ThreadPoolExecutor
+from typing import Callable
 
 from cli_ui import print_tool_result
 from hooks import HookRunner
-from memory import maybe_compress
-from planning import after_tool_nudge, prepare_user_turn
+from memory import estimate_tokens, maybe_compress
+from metrics import Metrics
+from model_provider import ModelProvider
+from planning import PlanState, after_tool_nudge, prepare_user_turn, update_plan_state
 from registry import ToolRegistry
+from result_types import ToolResult
 from retry import MAX_RETRIES
 from snapshots import SnapshotRecorder
+from trace import TraceLogger
 from tool_types import RetryableError
 
 
@@ -20,39 +25,113 @@ def run_tool_batch(
     *,
     hooks: HookRunner | None,
     store: SnapshotRecorder,
+    metrics: Metrics | None = None,
+    trace: TraceLogger | None = None,
 ) -> list[dict]:
-    """并行执行同一轮的所有 tool_use，并按原始顺序返回 tool_result。"""
+    """只并行执行连续的安全工具，并按原始顺序返回 tool_result。"""
     if not tool_blocks:
         return []
 
     store.begin_batch()
 
-    def execute(block: dict) -> tuple[str, str]:
-        result = registry.run(block["name"], block["input"], hooks=hooks)
+    def execute(block: dict) -> tuple[str, ToolResult]:
+        if trace:
+            trace.record("tool_start", tool=block["name"], tool_use_id=block["id"])
+        result = registry.run_result(block["name"], block["input"], hooks=hooks)
+        if trace:
+            trace.record(
+                "tool_end",
+                tool=block["name"],
+                tool_use_id=block["id"],
+                ok=result.ok,
+                error_type=result.error_type,
+                metadata=result.metadata,
+            )
         return block["id"], result
 
+    def execute_safe_group(blocks: list[dict]) -> list[tuple[str, ToolResult]]:
+        if not blocks:
+            return []
+        if len(blocks) == 1:
+            return [execute(blocks[0])]
+        with ThreadPoolExecutor(max_workers=min(len(blocks), 8)) as pool:
+            return list(pool.map(execute, blocks))
+
+    pairs: list[tuple[str, ToolResult]] = []
+    executed_pairs: list[tuple[str, ToolResult]] = []
+    results_complete = False
+    rollback_attempted = False
+    rollback_succeeded = False
     try:
-        if len(tool_blocks) == 1:
-            pairs = [execute(tool_blocks[0])]
+        safe_group: list[dict] = []
+        for block in tool_blocks:
+            tool = registry.get(block["name"])
+            if tool and tool.parallel_safe and hooks is None:
+                safe_group.append(block)
+                continue
+            pairs.extend(execute_safe_group(safe_group))
+            safe_group = []
+            pairs.append(execute(block))
+        pairs.extend(execute_safe_group(safe_group))
+        executed_pairs = list(pairs)
+        results_complete = True
+        if any(result.is_failure() for _, result in pairs):
+            rollback = getattr(store, "rollback_batch", None)
+            rollback_attempted = True
+            if rollback:
+                rollback()
+                rolled_back = True
+                rollback_succeeded = True
+            else:
+                store.discard_batch()
+                rolled_back = False
+            if rolled_back:
+                block_names = {block["id"]: block["name"] for block in tool_blocks}
+                rolled_back_pairs: list[tuple[str, ToolResult]] = []
+                for tool_use_id, result in pairs:
+                    tool = registry.get(block_names[tool_use_id])
+                    if result.ok and tool and tool.side_effects.write_args:
+                        result = ToolResult.fatal(
+                            "rolled_back",
+                            "Tool completed, but its file changes were rolled back because another tool in this batch failed.",
+                            suggestion="Fix the failed tool and retry the file change.",
+                            metadata={"rolled_back": True},
+                        )
+                    rolled_back_pairs.append((tool_use_id, result))
+                pairs = rolled_back_pairs
         else:
-            with ThreadPoolExecutor(max_workers=min(len(tool_blocks), 8)) as pool:
-                pairs = list(pool.map(execute, tool_blocks))
-        store.commit_batch()
+            store.commit_batch()
     except Exception:
-        store.discard_batch()
+        if not rollback_attempted:
+            rollback = getattr(store, "rollback_batch", None)
+            rollback_attempted = True
+            if rollback:
+                rollback()
+            else:
+                store.discard_batch()
+        if (
+            metrics
+            and results_complete
+            and any(result.is_failure() for _, result in executed_pairs)
+        ):
+            metrics.record_tools(
+                [result for _, result in executed_pairs],
+                rollback_succeeded=rollback_succeeded,
+            )
         raise
 
     results_by_id = dict(pairs)
     tool_results = []
     for block in tool_blocks:
         result = results_by_id[block["id"]]
-        print_tool_result(block["name"], block["input"], result)
-        tool_results.append(
-            {
-                "type": "tool_result",
-                "tool_use_id": block["id"],
-                "content": result,
-            }
+        rendered = result.to_model_text()
+        print_tool_result(block["name"], block["input"], rendered)
+        tool_result = result.to_message_block(block["id"])
+        tool_results.append(tool_result)
+    if metrics:
+        metrics.record_tools(
+            [result for _, result in executed_pairs],
+            rollback_succeeded=rollback_succeeded,
         )
     return tool_results
 
@@ -65,50 +144,120 @@ def run_agent_turn(
     tools_schema: list[dict],
     hook_runner: HookRunner | None,
     store: SnapshotRecorder,
-    call_api,
-    render_markdown,
-) -> None:
+    call_api=None,
+    render_markdown=None,
+    model_provider: ModelProvider | None = None,
+    plan_state: PlanState | None = None,
+    metrics: Metrics | None = None,
+    trace: TraceLogger | None = None,
+    checkpoint: Callable[[], None] | None = None,
+) -> bool:
     """执行一轮 agent 内层循环，直到模型不再请求工具。"""
     while True:
-        messages[:] = maybe_compress(messages)
+        tools_schema[:] = registry.schema()
+        reserved_tokens = (
+            estimate_tokens(
+                [
+                    {"role": "system", "content": system_prompt},
+                    {"role": "system", "content": tools_schema},
+                ]
+            )
+            + 8192
+        )
+        messages[:] = maybe_compress(messages, reserved_tokens=reserved_tokens)
+        streamed = False
         try:
-            response = call_api(messages, system_prompt, tools_schema)
+            if metrics:
+                metrics.record_api()
+            if trace:
+                trace.record(
+                    "model_request",
+                    message_count=len(messages),
+                    tool_count=len(tools_schema),
+                )
+            if model_provider:
+                from theme import CYAN, RESET
+
+                def on_text(text: str) -> None:
+                    nonlocal streamed
+                    streamed = True
+                    print(
+                        f"{CYAN}{render_markdown(text)}{RESET}",
+                        end="",
+                        flush=True,
+                    )
+
+                response = model_provider.complete(
+                    messages,
+                    system_prompt,
+                    tools_schema,
+                    on_text=on_text,
+                )
+            else:
+                if call_api is None:
+                    raise RuntimeError("no model provider configured")
+                response = call_api(messages, system_prompt, tools_schema)
         except RetryableError as err:
+            if metrics:
+                metrics.api_failures += 1
+            if trace:
+                trace.record("model_error", error=str(err), retryable=True)
             from theme import RED, RESET
 
             print(f"{RED}⏺ API failed after {MAX_RETRIES} retries: {err}{RESET}")
-            break
+            return False
 
         content_blocks = response.get("content", [])
+        if trace:
+            trace.record(
+                "model_response",
+                stop_reason=response.get("stop_reason"),
+                usage=response.get("usage") or {},
+                content_blocks=len(content_blocks),
+            )
+        if metrics:
+            metrics.record_usage(response.get("usage"))
         tool_blocks = [b for b in content_blocks if b["type"] == "tool_use"]
 
         from theme import CYAN, RESET
 
-        for block in content_blocks:
-            if block["type"] == "text":
-                print(f"\n{CYAN}⏺{RESET} {render_markdown(block['text'])}")
+        if not streamed:
+            for block in content_blocks:
+                if block["type"] == "text":
+                    print(f"\n{CYAN}⏺{RESET} {render_markdown(block['text'])}")
+        elif content_blocks:
+            print()
 
         tool_results = run_tool_batch(
             registry,
             tool_blocks,
             hooks=hook_runner,
             store=store,
+            metrics=metrics,
+            trace=trace,
         )
 
         messages.append({"role": "assistant", "content": content_blocks})
+        if plan_state is not None:
+            update_plan_state(plan_state, messages)
         if not tool_results:
-            break
+            return True
         messages.append({"role": "user", "content": tool_results})
-        nudge = after_tool_nudge(tool_results, messages)
+        nudge = after_tool_nudge(tool_results, messages, plan_state=plan_state)
         if nudge:
             messages.append({"role": "user", "content": nudge})
+        if checkpoint:
+            checkpoint()
 
 
 def prepare_and_append_user_message(
     messages: list[dict],
     user_input: str,
+    plan_state: PlanState | None = None,
 ) -> None:
-    messages.append({
-        "role": "user",
-        "content": prepare_user_turn(user_input, messages),
-    })
+    messages.append(
+        {
+            "role": "user",
+            "content": prepare_user_turn(user_input, messages, plan_state=plan_state),
+        }
+    )

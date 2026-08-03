@@ -45,10 +45,12 @@ class TestSnapshots(unittest.TestCase):
             f.write("after\n")
         self.store.commit_batch()
 
-        self.assertEqual(open(self.path, encoding="utf-8").read(), "after\n")
+        with open(self.path, encoding="utf-8") as file:
+            self.assertEqual(file.read(), "after\n")
         result = self.registry.run("undo", {})
         self.assertTrue(result.startswith("ok"))
-        self.assertEqual(open(self.path, encoding="utf-8").read(), "before\n")
+        with open(self.path, encoding="utf-8") as file:
+            self.assertEqual(file.read(), "before\n")
 
     def test_diff_since_baseline(self):
         self.store.begin_batch()
@@ -67,7 +69,8 @@ class TestSnapshots(unittest.TestCase):
 +patched
 """
         self.registry.run("patch", {"path": self.path, "hunks": patch})
-        self.assertEqual(open(self.path, encoding="utf-8").read(), "patched\n")
+        with open(self.path, encoding="utf-8") as file:
+            self.assertEqual(file.read(), "patched\n")
 
 
 if __name__ == "__main__":

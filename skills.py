@@ -23,7 +23,9 @@ def load_instructions(cwd: str) -> str:
     for path in instruction_files:
         if os.path.isfile(path):
             try:
-                parts.append(f"<!-- {os.path.basename(path)} -->\n{open(path).read().strip()}")
+                parts.append(
+                    f"<!-- {os.path.basename(path)} -->\n{open(path).read().strip()}"
+                )
             except OSError:
                 pass
 
@@ -71,7 +73,9 @@ def load_skill_body(path: str) -> str:
     return open(path).read()
 
 
-def find_skill_matches(skills: list[NormalizedSkill], query: str) -> list[NormalizedSkill]:
+def find_skill_matches(
+    skills: list[NormalizedSkill], query: str
+) -> list[NormalizedSkill]:
     """按 id、名称、描述或路径，找到最可能的 skill。
 
     这里支持模糊匹配，因为大家通常更记得 skill 大概是做什么，
@@ -130,6 +134,8 @@ def list_skills_text(skills: list[NormalizedSkill]) -> str:
         return "No skills found."
     lines = []
     for skill in skills:
-        lines.append(f"  {skill.id} | {skill.name} [{skill.source}] — {skill.description}")
+        lines.append(
+            f"  {skill.id} | {skill.name} [{skill.source}] — {skill.description}"
+        )
         lines.append(f"    {skill.path}")
     return "\n".join(lines)

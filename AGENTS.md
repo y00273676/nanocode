@@ -17,6 +17,7 @@ nanocode 是一个极简的本地终端 coding agent：零外部依赖、纯 Pyt
 | `nanocode.py` | 薄入口：组装依赖、启动 REPL | `main()` |
 | `agent_loop.py` | agent 内层循环、工具批处理 | `run_tool_batch()`, `run_agent_turn()` |
 | `api_client.py` | API 调用与重试 | `call_api()` |
+| `model_provider.py` | 可注入的模型 provider、流式输出和 usage | `ModelProvider`, `MessagesAPIProvider` |
 | `cli_ui.py` | 终端输出 | `print_tool_result()`, `print_status()` |
 | `commands.py` | 斜杠命令 | `CommandContext`, `@command`, `handle_command()` |
 | `registry.py` | 工具注册与 backend 委派 | `ToolRegistry`, `make_registry()` |
@@ -31,8 +32,12 @@ nanocode 是一个极简的本地终端 coding agent：零外部依赖、纯 Pyt
 | `hooks.py` | Hook 执行与声明式路由 | `HookRunner`, `HookBinding` |
 | `mcp_client.py` | MCP 客户端（stdio + HTTP 传输） | `StdioTransport`, `HTTPTransport`, `MCPClient` |
 | `mcp_manager.py` | 多 MCP server 管理 | `MCPManager` |
+| `sandbox.py` | 工作区路径、命令和子进程资源策略 | `SandboxPolicy` |
 | `memory.py` | sliding window 上下文压缩 | `maybe_compress()`, 90k token budget |
 | `planning.py` | 规划能力（plan-first prompt） | `prepare_user_turn()`, `after_tool_nudge()` |
+| `session.py` | 会话保存、恢复和崩溃 checkpoint | `SessionStore`, `SessionState` |
+| `metrics.py` | 完成率、工具轮次、失败恢复和 token 指标 | `Metrics` |
+| `trace.py` | 脱敏 JSONL 执行 trace | `TraceLogger` |
 | `snapshots.py` | 变更快照（undo/diff 基线） | `SnapshotStore`, `SnapshotRecorder` |
 | `retry.py` | 指数退避重试 | `retry_with_backoff()`, 3 次重试 |
 | `patch_utils.py` | Unified diff 应用和生成 | `apply_unified_patch()`, `unified_diff()` |

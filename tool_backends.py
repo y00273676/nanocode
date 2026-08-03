@@ -84,4 +84,7 @@ class MCPToolBackend:
         return tool.backend_key == BACKEND_MCP
 
     def execute(self, tool: Tool, args: dict) -> ToolResult:
+        call_result = getattr(self._mcp, "call_result", None)
+        if call_result:
+            return call_result(tool.name, args)
         return ToolResult.success(self._mcp.call(tool.name, args))

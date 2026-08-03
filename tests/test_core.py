@@ -35,11 +35,16 @@ class TestMemory(unittest.TestCase):
         for i in range(12):
             messages.append({"role": "user", "content": f"question {i} " + "x" * 500})
             messages.append(
-                {"role": "assistant", "content": [{"type": "text", "text": f"answer {i}"}]}
+                {
+                    "role": "assistant",
+                    "content": [{"type": "text", "text": f"answer {i}"}],
+                }
             )
         compressed = maybe_compress(messages, keep_recent_turns=6)
         self.assertLess(len(compressed), len(messages))
-        self.assertTrue(compressed[0]["content"].startswith("[Earlier conversation summary"))
+        self.assertTrue(
+            compressed[0]["content"].startswith("[Earlier conversation summary")
+        )
 
 
 class TestPlanning(unittest.TestCase):
@@ -47,7 +52,9 @@ class TestPlanning(unittest.TestCase):
         self.assertFalse(is_complex_task("what files are here?"))
 
     def test_multi_step_task_detected(self):
-        self.assertTrue(is_complex_task("创建项目、写测试、运行测试、修复失败测试、然后提交"))
+        self.assertTrue(
+            is_complex_task("创建项目、写测试、运行测试、修复失败测试、然后提交")
+        )
 
     def test_plan_first_injected_once(self):
         task = "创建项目、写测试、运行测试、修复失败测试、然后提交"
@@ -70,7 +77,9 @@ class TestPlanning(unittest.TestCase):
             }
         ]
         self.assertTrue(has_active_plan(msgs))
-        failure_text = format_fatal_result("edit_failed", "old_string not found").to_model_text()
+        failure_text = format_fatal_result(
+            "edit_failed", "old_string not found"
+        ).to_model_text()
         self.assertTrue(tool_result_failed(failure_text))
         self.assertFalse(tool_result_failed("ok"))
         self.assertEqual(after_tool_nudge([{"content": "ok"}], msgs), CONTINUE_NUDGE)

@@ -1,0 +1,27 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "nanocode"
+version = "0.2.0"
+description = "A minimal local terminal coding agent"
+readme = "README.md"
+requires-python = ">=3.10"
+authors = [{name = "nanocode contributors"}]
+dependencies = []
+
+[project.scripts]
+nanocode = "nanocode:main"
+
+[tool.setuptools]
+py-modules = [
+  "agent_loop", "api_client", "cli_ui", "commands", "errors", "fs_utils",
+  "hooks", "memory", "metrics", "mcp_client", "mcp_manager", "model_provider",
+  "nanocode", "patch_utils", "planning", "registry", "result_types", "retry",
+  "sandbox", "session", "skills", "snapshots", "theme", "tool_backends",
+  "tool_spec", "tool_types", "tools_builtin", "trace",
+]
+
+[tool.setuptools.packages.find]
+include = ["config*"]

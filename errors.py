@@ -5,11 +5,18 @@ from __future__ import annotations
 
 class ToolError(Exception):
     """工具执行失败时抛出的异常基类。"""
-    pass
+
+    def __init__(
+        self, message: str, *, error_type: str = "tool_error", suggestion: str = ""
+    ):
+        super().__init__(message)
+        self.error_type = error_type
+        self.suggestion = suggestion
 
 
 class RetryableError(ToolError):
     """可重试错误：网络超时、5xx、rate limit 等。"""
+
     pass
 
 

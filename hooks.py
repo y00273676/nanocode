@@ -9,6 +9,7 @@ import subprocess
 from config.adapters.common import matcher_matches
 from config.normalize import NormalizedHook
 from result_types import tool_result_is_failure
+from sandbox import SandboxPolicy, SandboxViolation
 from tool_spec import HookBinding, Tool
 
 
@@ -20,10 +21,10 @@ def list_hooks_text(hooks: list[NormalizedHook]) -> str:
     for hook in hooks:
         matcher = f" | matcher={hook.matcher}" if hook.matcher else ""
         scope = hook.cwd or "-"
+        lines.append(f"  {hook.event} [{hook.source}] — {hook.command}{matcher}")
         lines.append(
-            f"  {hook.event} [{hook.source}] — {hook.command}{matcher}"
+            f"    cwd={scope} timeout={hook.timeout or 30} fail_closed={hook.fail_closed}"
         )
-        lines.append(f"    cwd={scope} timeout={hook.timeout or 30} fail_closed={hook.fail_closed}")
     return "\n".join(lines)
 
 
@@ -60,9 +61,16 @@ def _binding_payload(
 
 
 class HookRunner:
-    def __init__(self, hooks: list[NormalizedHook], *, project_cwd: str):
+    def __init__(
+        self,
+        hooks: list[NormalizedHook],
+        *,
+        project_cwd: str,
+        sandbox: SandboxPolicy | None = None,
+    ):
         self.hooks = hooks
         self.project_cwd = project_cwd
+        self.sandbox = sandbox
         self._warned = False
 
     def _matching(self, event: str, match_value: str) -> list[NormalizedHook]:
@@ -87,14 +95,22 @@ class HookRunner:
         return {"agent_message": json.dumps(parsed)}
 
     def _run_one(self, hook: NormalizedHook, payload: dict) -> dict | None:
-        if not os.environ.get("NANOCODE_TRUST_HOOKS") and not self._warned:
-            print(
-                "\033[33m⏺ hooks loaded; set NANOCODE_TRUST_HOOKS=1 to acknowledge\033[0m"
-            )
-            self._warned = True
+        if os.environ.get("NANOCODE_TRUST_HOOKS") != "1":
+            if not self._warned:
+                print(
+                    "\033[33m⏺ hooks disabled; set NANOCODE_TRUST_HOOKS=1 to enable\033[0m"
+                )
+                self._warned = True
+            return None
 
         cwd = hook.cwd or self.project_cwd
         try:
+            if self.sandbox:
+                self.sandbox.check_command(hook.command)
+                cwd = self.sandbox.resolve_path(cwd)
+                process_kwargs = self.sandbox.child_process_kwargs(cwd=cwd)
+            else:
+                process_kwargs = {"cwd": cwd}
             proc = subprocess.run(
                 hook.command,
                 shell=True,
@@ -102,8 +118,12 @@ class HookRunner:
                 capture_output=True,
                 text=True,
                 timeout=hook.timeout or 30,
-                cwd=cwd,
+                **process_kwargs,
             )
+        except SandboxViolation as err:
+            if hook.fail_closed:
+                return {"permission": "deny", "agent_message": str(err)}
+            return None
         except subprocess.TimeoutExpired:
             if hook.fail_closed:
                 return {"permission": "deny", "agent_message": "hook timed out"}
@@ -148,7 +168,11 @@ class HookRunner:
             match_value=prompt,
         )
         if result.get("permission") == "deny":
-            reason = result.get("agent_message") or result.get("user_message") or "denied by hook"
+            reason = (
+                result.get("agent_message")
+                or result.get("user_message")
+                or "denied by hook"
+            )
             return prompt, reason
         updated = result.get("prompt") or result.get("updatedPrompt")
         return (updated if updated else prompt), None

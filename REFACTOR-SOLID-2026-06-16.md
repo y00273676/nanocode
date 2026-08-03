@@ -87,8 +87,7 @@ class ToolResult:
     def is_failure(self) -> bool:
         return not self.ok
 
-    def to_model_text(self) -> str:
-        ...
+    def to_model_text(self) -> str: ...
 ```
 
 执行要求：
@@ -232,6 +231,7 @@ def make_builtin_tools(store: SnapshotRecorder) -> list[Tool]:
     def _write_handler(args: dict) -> ToolResult:
         store.record_file(args["path"])
         ...
+
     return [...]
 ```
 
@@ -436,6 +436,7 @@ class ToolBackend(Protocol):
 class HookBinding:
     event: str
     match_value_key: str = ""
+
 
 @dataclass
 class ToolSpec:

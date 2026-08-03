@@ -13,6 +13,7 @@
 - **Skills**：自动发现、列出、加载，模型也能直接调用 `list_skills` / `load_skill`
 - **Hooks**：支持 prompt / tool / shell / MCP 前后钩子
 - **MCP**：支持本地 stdio 和远程 HTTP URL
+- **沙箱**：可选的工作区路径限制、Shell 风险拦截和子进程资源限制
 - **对话历史**：支持多轮上下文
 - **终端体验**：彩色输出，支持简单 Markdown 粗体渲染
 
@@ -23,15 +24,10 @@
 - 会把用户输入送到 Anthropic 或 OpenRouter 的 Messages API
 - 会把模型返回的 `tool_use` 在本地执行，再把 `tool_result` 塞回上下文
 - 会自动发现项目和用户目录中的 skills、hooks、MCP 配置
-- 会在终端里展示工具执行过程和结果
+- 会在终端里展示工具执行过程、流式模型文本、usage 和执行指标
+- 会自动保存会话，支持崩溃后恢复最近一次 checkpoint
 
-如果拿它和 Claude Code / Cursor Agent 这种更成熟的产品比，后面还可以继续补（详细路线图见 [ROADMAP.md](ROADMAP.md)）：
-
-- 更全的 MCP 能力面，比如 resources、prompts、订阅和更完整的传输兼容
-- 更强的上下文管理，比如自动摘要、历史裁剪、长期记忆、文件索引
-- 更严格的权限层和审计能力
-- 更完整的任务编排，比如计划、子任务、并行调用、重试和回滚
-- 更稳的测试矩阵和真实集成回归
+当前路线图中的执行内核、MCP/provider 可靠性、任务状态、发布配置和基础 trace 已实现；暂不包含路线图明确暂缓的子 agent、向量数据库和 GUI。
 
 ## 工作方式
 
@@ -60,7 +56,10 @@ flowchart TB
 | `edit` | 替换内容 | 默认要求 `old` 唯一；`all=true` 可替换全部 |
 | `glob` | 匹配文件 | 递归匹配并按最近修改时间排序 |
 | `grep` | 搜索文本 | 正则搜索，最多返回 50 条结果 |
-| `bash` | 执行命令 | stdout / stderr 合并输出，超时 30 秒 |
+| `bash` | 执行命令 | stdout / stderr 合并输出，墙钟超时 30 秒，结果最多 100k 字符 |
+| `undo` | 撤销文件修改 | 回退最近一批 write/edit/patch；不承诺撤销 bash 副作用 |
+| `diff` | 查看文件差异 | 对比文件和最近一次修改前的基线 |
+| `patch` | 应用补丁 | 应用 unified diff hunks |
 
 工具和 MCP 工具都会一起暴露给模型。
 
@@ -91,7 +90,7 @@ Hooks 会在相关事件前后触发，并以 JSON stdin/stdout 的方式执行�
 
 ### 关键行为
 
-- 默认会提示你设置 `NANOCODE_TRUST_HOOKS=1`，用于确认你接受 hooks 执行
+- 默认禁用 hooks；只有设置 `NANOCODE_TRUST_HOOKS=1` 后才会执行
 - hook 可以返回 JSON，来修改 prompt、输入或权限结果
 - 如果 hook 返回非 JSON 文本，会被当作 `agent_message`
 
@@ -112,7 +111,7 @@ MCP server 支持两种方式：
 - **stdio**：通过命令启动本地进程
 - **HTTP URL**：通过远程 HTTP endpoint 连接
 
-会自动完成初始化、`tools/list`，并把工具映射成 `mcp__server__tool` 的形式供模型调用。
+会自动完成初始化、带分页的 `tools/list`，监听工具变化通知，并把工具映射成 `mcp__server__tool` 的形式供模型调用。stdio 请求有超时和 stderr drain；HTTP 支持 timeout、自定义 headers 和 session 清理。
 
 ### 配置位置
 
@@ -132,6 +131,44 @@ MCP server 支持两种方式：
 | `NANOCODE_PROVIDERS` | 控制加载哪些 provider，默认 `cursor,claude,codex` |
 | `NANOCODE_TRUST_HOOKS` | 设置为 `1` 表示接受 hooks 执行 |
 | `MCP_PROTOCOL_VERSION` | 覆盖 MCP 协议版本，默认 `2025-06-18` |
+| `API_TIMEOUT` | Messages API 请求超时，默认 120 秒 |
+| `NANOCODE_SESSION_FILE` | 覆盖会话 checkpoint 文件路径 |
+| `NANOCODE_TRACE` | 设置为 `1` 开启 JSONL trace |
+| `NANOCODE_TRACE_FILE` | 覆盖 JSONL trace 文件路径 |
+
+### 沙箱
+
+沙箱默认关闭，以保持旧脚本和旧配置的兼容性。通过 `NANOCODE_SANDBOX` 开启：
+
+| 变量 | 作用 |
+|------|------|
+| `NANOCODE_SANDBOX` | `workspace` 开启工作区路径限制；`strict` 额外拦截明显的提权、主机破坏和网络命令；`off`（默认）关闭 |
+| `NANOCODE_SANDBOX_ROOT` | 沙箱工作区根目录，默认是启动 nanocode 时的当前目录 |
+| `NANOCODE_SANDBOX_EXTRA_PATHS` | 额外允许访问的目录，多个路径用系统路径分隔符连接 |
+| `NANOCODE_SANDBOX_NETWORK` | `allow` 或 `deny`；`strict` 默认是 `deny`，也会拒绝远程 HTTP MCP |
+| `NANOCODE_SANDBOX_TIMEOUT` | Shell 子进程墙钟超时，默认 30 秒 |
+| `NANOCODE_SANDBOX_MAX_OUTPUT` | Shell 最大输出字符数，默认 100000 |
+| `NANOCODE_SANDBOX_MAX_CPU_SECONDS` | POSIX 子进程 CPU 秒数上限，可选 |
+| `NANOCODE_SANDBOX_MAX_MEMORY_MB` | POSIX 子进程虚拟内存上限，可选 |
+| `NANOCODE_SANDBOX_MAX_PROCESSES` | POSIX 子进程数量上限，可选 |
+| `NANOCODE_SANDBOX_MAX_FILE_MB` | POSIX 子进程单文件大小上限，可选 |
+
+例如，只允许 agent 操作当前项目：
+
+```bash
+export NANOCODE_SANDBOX=workspace
+python3 nanocode.py
+```
+
+更严格的策略：
+
+```bash
+export NANOCODE_SANDBOX=strict
+export NANOCODE_SANDBOX_MAX_MEMORY_MB=1024
+python3 nanocode.py
+```
+
+当前沙箱是标准库级别的策略控制，不是操作系统级安全边界。它可以阻止 nanocode 自己的文件工具越过工作区，也会拦截一批明显危险命令；但任意 Shell 脚本仍可能通过复杂间接方式访问系统资源。运行不可信代码时，仍应配合容器或操作系统级进程隔离。
 
 ### 提供商
 
@@ -142,6 +179,13 @@ nanocode 会从这些 provider 里读取配置并合并：
 - `codex`
 
 ## 使用
+
+安装为 CLI：
+
+```bash
+python3 -m pip install .
+nanocode
+```
 
 ```bash
 export ANTHROPIC_API_KEY="your-key"
@@ -172,6 +216,12 @@ python nanocode.py
 | `/hooks` | 列出当前 hooks |
 | `/skills` | 列出当前 skills |
 | `/skill <name>` | 加载某个 skill 到上下文 |
+| `/undo` | 撤销最近一批文件修改 |
+| `/diff <path>` | 查看文件修改差异 |
+| `/status` | 查看 provider、usage、沙箱和执行指标 |
+| `/plan` | 查看当前计划；`/plan complete` 或 `/plan abandon` 更新状态 |
+| `/compact` | 立即压缩较早对话 |
+| `/save` / `/restore` | 手动保存或恢复会话 |
 
 ## 代码结构
 
@@ -179,7 +229,8 @@ python nanocode.py
 |------|------|
 | `nanocode.py` | 薄入口：组装依赖、启动 REPL |
 | `agent_loop.py` | agent 内层循环、工具批处理 |
-| `api_client.py` | Anthropic / OpenRouter API 调用 |
+| `api_client.py` | 兼容旧调用方的 API 入口 |
+| `model_provider.py` | 可注入的 Messages API provider、流式输出和 usage |
 | `cli_ui.py` | 终端输出与状态摘要 |
 | `commands.py` | 斜杠命令注册与处理 |
 | `registry.py` | 工具注册与 backend 委派 |
@@ -194,6 +245,10 @@ python nanocode.py
 | `hooks.py` | hooks 执行与声明式事件路由 |
 | `mcp_client.py` | MCP stdio / HTTP 客户端 |
 | `mcp_manager.py` | 多 MCP server 管理 |
+| `sandbox.py` | 工作区路径、命令和子进程资源策略 |
+| `session.py` | 原子会话 checkpoint 和恢复 |
+| `metrics.py` | 完成率、工具轮次和失败恢复指标 |
+| `trace.py` | 脱敏 JSONL 执行 trace |
 | `snapshots.py` | 变更快照（undo/diff 基线） |
 | `config/` | Cursor / Claude Code / Codex 配置适配器 |
 

@@ -5,34 +5,65 @@ from __future__ import annotations
 import glob as globlib
 import os
 import re
+import signal
 import subprocess
+import tempfile
 
 from fs_utils import safe_read, safe_readlines, safe_write
 from patch_utils import apply_unified_patch, unified_diff
 from result_types import ToolResult
+from sandbox import SandboxPolicy, SandboxViolation
 from snapshots import SnapshotRecorder, _BASELINE_MISSING
 from theme import DIM, RESET
-from tool_spec import BACKEND_BUILTIN, HookBinding, Param, Tool
+from tool_spec import BACKEND_BUILTIN, HookBinding, Param, SideEffectMetadata, Tool
+
+BASH_TIMEOUT_SECONDS = 30
+MAX_BASH_OUTPUT_CHARS = 100_000
 
 
-def make_builtin_tools(store: SnapshotRecorder) -> list[Tool]:
+def make_builtin_tools(
+    store: SnapshotRecorder,
+    sandbox: SandboxPolicy | None = None,
+) -> list[Tool]:
     """根据注入的快照 store 构建内置工具列表。"""
 
+    def _path(path: str, *, write: bool = False) -> str:
+        return sandbox.resolve_path(path, write=write) if sandbox else path
+
+    def _glob_pattern(base: str, pattern: str) -> str:
+        if sandbox:
+            return sandbox.resolve_glob_pattern(base, pattern)
+        return (base + "/" + pattern).replace("//", "/")
+
+    def _allowed_matches(files: list[str]) -> list[str]:
+        if not sandbox:
+            return files
+        result = []
+        for filepath in files:
+            try:
+                result.append(sandbox.resolve_path(filepath))
+            except SandboxViolation:
+                # 符号链接可能把 glob 命中带到工作区外，直接隐藏该结果。
+                continue
+        return result
+
     def _read_handler(args: dict) -> str:
-        lines = safe_readlines(args["path"])
+        lines = safe_readlines(_path(args["path"]))
         offset = args.get("offset", 0)
         limit = args.get("limit", len(lines))
         selected = lines[offset : offset + limit]
-        return "".join(f"{offset + idx + 1:4}| {line}" for idx, line in enumerate(selected))
+        return "".join(
+            f"{offset + idx + 1:4}| {line}" for idx, line in enumerate(selected)
+        )
 
     def _write_handler(args: dict) -> str:
-        path = args["path"]
+        path = _path(args["path"], write=True)
         store.record_file(path)
         safe_write(path, args["content"])
         return "ok"
 
     def _edit_handler(args: dict) -> ToolResult:
-        path = args["path"]
+        path = _path(args["path"], write=True)
         text = safe_read(path)
         old, new = args["old"], args["new"]
         if old not in text:
@@ -44,13 +75,15 @@ def make_builtin_tools(store: SnapshotRecorder) -> list[Tool]:
                 f"old_string appears {count} times, must be unique (use all=true)",
             )
         store.record_file(path)
-        replacement = text.replace(old, new) if args.get("all") else text.replace(old, new, 1)
+        replacement = (
+            text.replace(old, new) if args.get("all") else text.replace(old, new, 1)
+        )
         safe_write(path, replacement)
         return ToolResult.success("ok")
 
     def _glob_handler(args: dict) -> str:
-        pattern = (args.get("path", ".") + "/" + args["pat"]).replace("//", "/")
-        files = globlib.glob(pattern, recursive=True)
+        pattern = _glob_pattern(args.get("path", "."), args["pat"])
+        files = _allowed_matches(globlib.glob(pattern, recursive=True))
         files = sorted(
             files,
             key=lambda f: os.path.getmtime(f) if os.path.isfile(f) else 0,
@@ -61,44 +94,93 @@ def make_builtin_tools(store: SnapshotRecorder) -> list[Tool]:
     def _grep_handler(args: dict) -> str:
         pattern = re.compile(args["pat"])
         hits = []
-        for filepath in globlib.glob(args.get("path", ".") + "/**", recursive=True):
+        search_pattern = _glob_pattern(args.get("path", "."), "**")
+        for filepath in _allowed_matches(globlib.glob(search_pattern, recursive=True)):
             try:
-                for line_num, line in enumerate(open(filepath), 1):
+                for line_num, line in enumerate(safe_readlines(filepath), 1):
                     if pattern.search(line):
                         hits.append(f"{filepath}:{line_num}:{line.rstrip()}")
             except Exception:
                 pass
         return "\n".join(hits[:50]) or "none"
 
-    def _bash_handler(args: dict) -> str:
-        store.record_bash(args["cmd"])
-        proc = subprocess.Popen(
-            args["cmd"],
-            shell=True,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.STDOUT,
-            text=True,
+    def _bash_handler(args: dict) -> ToolResult:
+        command = args["cmd"]
+        if sandbox:
+            sandbox.check_command(command)
+        store.record_bash(command)
+        timed_out = False
+        timeout = sandbox.command_timeout if sandbox else BASH_TIMEOUT_SECONDS
+        max_output_chars = (
+            sandbox.max_output_chars if sandbox else MAX_BASH_OUTPUT_CHARS
         )
-        output_lines = []
-        try:
-            while True:
-                line = proc.stdout.readline()
-                if not line and proc.poll() is not None:
-                    break
-                if line:
-                    print(f"  {DIM}│ {line.rstrip()}{RESET}", flush=True)
-                    output_lines.append(line)
-            proc.wait(timeout=30)
-        except subprocess.TimeoutExpired:
-            proc.kill()
-            output_lines.append("\n(timed out after 30s)")
-        return "".join(output_lines).strip() or "(empty)"
+        with tempfile.TemporaryFile(mode="w+t", encoding="utf-8") as output_file:
+            popen_kwargs = {
+                "shell": True,
+                "stdout": output_file,
+                "stderr": subprocess.STDOUT,
+                "text": True,
+            }
+            if sandbox:
+                popen_kwargs.update(sandbox.child_process_kwargs())
+            else:
+                popen_kwargs["start_new_session"] = True
+            proc = subprocess.Popen(
+                command,
+                **popen_kwargs,
+            )
+            try:
+                proc.wait(timeout=timeout)
+            except subprocess.TimeoutExpired:
+                timed_out = True
+                if os.name == "posix":
+                    try:
+                        os.killpg(proc.pid, signal.SIGKILL)
+                    except ProcessLookupError:
+                        pass
+                else:
+                    proc.kill()
+                proc.wait()
+
+            output_file.seek(0)
+            output = output_file.read(max_output_chars + 1)
+
+        truncated = len(output) > max_output_chars
+        output = output[:max_output_chars]
+        for line in output.splitlines():
+            print(f"  {DIM}│ {line}{RESET}", flush=True)
+        if truncated:
+            output += f"\n(output truncated after {max_output_chars} characters)"
+        if timed_out:
+            output += f"\n(timed out after {timeout}s)"
+        elif proc.returncode:
+            output += f"\n(exit code {proc.returncode})"
+        output = output.strip() or "(empty)"
+        metadata = {
+            "exit_code": proc.returncode,
+            "timed_out": timed_out,
+            "truncated": truncated,
+            "output_chars": len(output),
+        }
+        if timed_out:
+            return ToolResult.fatal(
+                "command_timeout",
+                output,
+                metadata=metadata,
+            )
+        if proc.returncode:
+            return ToolResult.fatal(
+                "command_failed",
+                output,
+                metadata=metadata,
+            )
+        return ToolResult.success(output, metadata=metadata)
 
     def _undo_handler(_args: dict) -> ToolResult:
         return store.undo()
 
     def _diff_handler(args: dict) -> ToolResult:
-        path = args["path"]
+        path = _path(args["path"])
         baseline = store.baseline(path)
         if baseline is _BASELINE_MISSING:
             return ToolResult.fatal(
@@ -109,7 +191,7 @@ def make_builtin_tools(store: SnapshotRecorder) -> list[Tool]:
         return ToolResult.success(unified_diff(baseline, current, path))
 
     def _patch_handler(args: dict) -> str:
-        path = args["path"]
+        path = _path(args["path"], write=True)
         text = safe_read(path)
         store.record_file(path)
         patched = apply_unified_patch(text, args["hunks"])
@@ -124,12 +206,25 @@ def make_builtin_tools(store: SnapshotRecorder) -> list[Tool]:
             description="Read file with line numbers (file path, not directory)",
             params=[
                 Param(name="path", type="string", description="File path to read"),
-                Param(name="offset", type="integer", description="Start line offset", required=False, default=0),
-                Param(name="limit", type="integer", description="Max lines to read", required=False),
+                Param(
+                    name="offset",
+                    type="integer",
+                    description="Start line offset",
+                    required=False,
+                    default=0,
+                ),
+                Param(
+                    name="limit",
+                    type="integer",
+                    description="Max lines to read",
+                    required=False,
+                ),
             ],
             handler=_read_handler,
             category="file",
             backend_key=BACKEND_BUILTIN,
+            parallel_safe=True,
+            side_effects=SideEffectMetadata(read_args=("path",)),
             before_hooks=read_before,
         ),
         Tool(
@@ -142,6 +237,7 @@ def make_builtin_tools(store: SnapshotRecorder) -> list[Tool]:
             handler=_write_handler,
             category="file",
             backend_key=BACKEND_BUILTIN,
+            side_effects=SideEffectMetadata(write_args=("path",)),
             before_hooks=read_before,
             after_hooks=[HookBinding("after_edit")],
         ),
@@ -152,11 +248,18 @@ def make_builtin_tools(store: SnapshotRecorder) -> list[Tool]:
                 Param(name="path", type="string", description="File path to edit"),
                 Param(name="old", type="string", description="Text to replace"),
                 Param(name="new", type="string", description="Replacement text"),
-                Param(name="all", type="boolean", description="Replace all occurrences", required=False, default=False),
+                Param(
+                    name="all",
+                    type="boolean",
+                    description="Replace all occurrences",
+                    required=False,
+                    default=False,
+                ),
             ],
             handler=_edit_handler,
             category="file",
             backend_key=BACKEND_BUILTIN,
+            side_effects=SideEffectMetadata(read_args=("path",), write_args=("path",)),
             before_hooks=read_before,
             after_hooks=[HookBinding("after_edit")],
         ),
@@ -165,22 +268,38 @@ def make_builtin_tools(store: SnapshotRecorder) -> list[Tool]:
             description="Find files by pattern, sorted by mtime",
             params=[
                 Param(name="pat", type="string", description="Glob pattern"),
-                Param(name="path", type="string", description="Base directory", required=False, default="."),
+                Param(
+                    name="path",
+                    type="string",
+                    description="Base directory",
+                    required=False,
+                    default=".",
+                ),
             ],
             handler=_glob_handler,
             category="file",
             backend_key=BACKEND_BUILTIN,
+            parallel_safe=True,
+            side_effects=SideEffectMetadata(read_args=("path",)),
         ),
         Tool(
             name="grep",
             description="Search files for regex pattern",
             params=[
                 Param(name="pat", type="string", description="Regex pattern"),
-                Param(name="path", type="string", description="Base directory", required=False, default="."),
+                Param(
+                    name="path",
+                    type="string",
+                    description="Base directory",
+                    required=False,
+                    default=".",
+                ),
             ],
             handler=_grep_handler,
             category="file",
             backend_key=BACKEND_BUILTIN,
+            parallel_safe=True,
+            side_effects=SideEffectMetadata(read_args=("path",)),
         ),
         Tool(
             name="bash",
@@ -191,16 +310,22 @@ def make_builtin_tools(store: SnapshotRecorder) -> list[Tool]:
             handler=_bash_handler,
             category="shell",
             backend_key=BACKEND_BUILTIN,
+            side_effects=SideEffectMetadata(
+                external=True, description="Runs a local shell command"
+            ),
             before_hooks=[HookBinding("before_shell", match_arg="cmd")],
             after_hooks=[HookBinding("after_shell", match_arg="cmd")],
         ),
         Tool(
             name="undo",
-            description="Revert the last write/edit/bash change batch",
+            description="Revert the last write/edit/patch change batch",
             params=[],
             handler=_undo_handler,
             category="file",
             backend_key=BACKEND_BUILTIN,
+            side_effects=SideEffectMetadata(
+                write_args=(), description="Restores recorded files"
+            ),
         ),
         Tool(
             name="diff",
@@ -211,6 +336,8 @@ def make_builtin_tools(store: SnapshotRecorder) -> list[Tool]:
             handler=_diff_handler,
             category="file",
             backend_key=BACKEND_BUILTIN,
+            parallel_safe=True,
+            side_effects=SideEffectMetadata(read_args=("path",)),
         ),
         Tool(
             name="patch",
@@ -222,6 +349,7 @@ def make_builtin_tools(store: SnapshotRecorder) -> list[Tool]:
             handler=_patch_handler,
             category="file",
             backend_key=BACKEND_BUILTIN,
+            side_effects=SideEffectMetadata(read_args=("path",), write_args=("path",)),
             before_hooks=read_before,
             after_hooks=[HookBinding("after_edit")],
         ),

@@ -25,7 +25,12 @@ class TestToolBatch(unittest.TestCase):
 
     def test_parallel_batch_preserves_order(self):
         blocks = [
-            {"type": "tool_use", "id": "a", "name": "read", "input": {"path": "sample.txt"}},
+            {
+                "type": "tool_use",
+                "id": "a",
+                "name": "read",
+                "input": {"path": "sample.txt"},
+            },
             {"type": "tool_use", "id": "b", "name": "glob", "input": {"pat": "*.txt"}},
         ]
 
@@ -45,7 +50,12 @@ class TestToolBatch(unittest.TestCase):
 
     def test_batch_discards_on_exception(self):
         blocks = [
-            {"type": "tool_use", "id": "a", "name": "read", "input": {"path": "sample.txt"}},
+            {
+                "type": "tool_use",
+                "id": "a",
+                "name": "read",
+                "input": {"path": "sample.txt"},
+            },
         ]
         self.store.begin_batch()
         self.store.record_file(self.path)
