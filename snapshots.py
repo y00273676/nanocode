@@ -1,6 +1,6 @@
-from __future__ import annotations
-
 """变更快照：支持 undo 和 diff 基线追踪。"""
+
+from __future__ import annotations
 
 import os
 import threading

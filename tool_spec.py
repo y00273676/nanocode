@@ -1,6 +1,6 @@
-from __future__ import annotations
-
 """工具 schema 与 hook 元数据定义。"""
+
+from __future__ import annotations
 
 from dataclasses import dataclass, field
 from typing import Any, Callable, Union

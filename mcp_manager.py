@@ -1,6 +1,6 @@
-from __future__ import annotations
-
 """Manage multiple MCP server processes."""
+
+from __future__ import annotations
 
 from config.normalize import NormalizedMCPServer
 from mcp_client import MCPClient

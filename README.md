@@ -223,6 +223,32 @@ python nanocode.py
 | `/compact` | 立即压缩较早对话 |
 | `/save` / `/restore` | 手动保存或恢复会话 |
 
+## 开发检查
+
+`make fix` 会在首次运行时自动创建 `.venv` 并安装开发工具。也可以只初始化环境：
+
+```bash
+make install-dev
+```
+
+自动修复 Ruff 告警、整理 import、格式化代码，并运行 Pyright：
+
+```bash
+make fix
+```
+
+只检查、不修改文件：
+
+```bash
+make lint
+```
+
+运行测试：
+
+```bash
+make test
+```
+
 ## 代码结构
 
 | 模块 | 作用 |
@@ -248,7 +274,7 @@ python nanocode.py
 | `sandbox.py` | 工作区路径、命令和子进程资源策略 |
 | `session.py` | 原子会话 checkpoint 和恢复 |
 | `metrics.py` | 完成率、工具轮次和失败恢复指标 |
-| `trace.py` | 脱敏 JSONL 执行 trace |
+| `trace_logger.py` | 脱敏 JSONL 执行 trace |
 | `snapshots.py` | 变更快照（undo/diff 基线） |
 | `config/` | Cursor / Claude Code / Codex 配置适配器 |
 

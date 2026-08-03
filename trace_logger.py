@@ -1,6 +1,6 @@
-from __future__ import annotations
-
 """JSONL 执行 trace，递归隐藏密钥和敏感环境变量。"""
+
+from __future__ import annotations
 
 import datetime as dt
 import hashlib

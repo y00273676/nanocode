@@ -1,6 +1,6 @@
-from __future__ import annotations
-
 """给 Cursor / Claude Code / Codex 适配器共用的解析辅助函数和基类。"""
+
+from __future__ import annotations
 
 import glob as globlib
 import json

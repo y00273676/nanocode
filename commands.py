@@ -1,6 +1,6 @@
-from __future__ import annotations
-
 """斜杠命令注册与处理。"""
+
+from __future__ import annotations
 
 from typing import Callable
 
@@ -14,7 +14,7 @@ from session import SessionStore
 from sandbox import SandboxPolicy
 from snapshots import SnapshotRecorder
 from theme import GREEN, RED, RESET
-from trace import TraceLogger
+from trace_logger import TraceLogger
 
 
 class CommandContext:

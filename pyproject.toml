@@ -11,6 +11,12 @@ requires-python = ">=3.10"
 authors = [{name = "nanocode contributors"}]
 dependencies = []
 
+[project.optional-dependencies]
+dev = [
+  "pyright>=1.1.411,<1.2",
+  "ruff>=0.16,<0.17",
+]
+
 [project.scripts]
 nanocode = "nanocode:main"
 
@@ -20,8 +26,23 @@ py-modules = [
   "hooks", "memory", "metrics", "mcp_client", "mcp_manager", "model_provider",
   "nanocode", "patch_utils", "planning", "registry", "result_types", "retry",
   "sandbox", "session", "skills", "snapshots", "theme", "tool_backends",
-  "tool_spec", "tool_types", "tools_builtin", "trace",
+  "tool_spec", "tool_types", "tools_builtin", "trace_logger",
 ]
 
 [tool.setuptools.packages.find]
 include = ["config*"]
+
+[tool.ruff]
+target-version = "py310"
+line-length = 88
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "UP"]
+ignore = ["E501"]
+
+[tool.pyright]
+include = ["*.py", "config", "tests"]
+exclude = ["build", "**/__pycache__", "*.egg-info"]
+pythonVersion = "3.10"
+typeCheckingMode = "basic"
+reportMissingImports = "error"

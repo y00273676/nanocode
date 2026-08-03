@@ -1,6 +1,6 @@
-from __future__ import annotations
-
 """上下文记忆管理：sliding window + token budget 感知压缩。"""
+
+from __future__ import annotations
 
 import json
 

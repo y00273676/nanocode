@@ -1,6 +1,6 @@
-from __future__ import annotations
-
 """本地执行沙箱策略：路径边界、命令策略和子进程资源限制。"""
+
+from __future__ import annotations
 
 import os
 import re

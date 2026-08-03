@@ -1,6 +1,6 @@
-from __future__ import annotations
-
 """Agent 循环与工具批处理。"""
+
+from __future__ import annotations
 
 from concurrent.futures import ThreadPoolExecutor
 from typing import Callable
@@ -15,7 +15,7 @@ from registry import ToolRegistry
 from result_types import ToolResult
 from retry import MAX_RETRIES
 from snapshots import SnapshotRecorder
-from trace import TraceLogger
+from trace_logger import TraceLogger
 from tool_types import RetryableError
 
 

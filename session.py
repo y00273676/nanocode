@@ -1,6 +1,6 @@
-from __future__ import annotations
-
 """会话持久化：原子保存消息、计划和恢复元数据。"""
+
+from __future__ import annotations
 
 import hashlib
 import json

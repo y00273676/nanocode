@@ -1,6 +1,6 @@
-from __future__ import annotations
-
 """Unified diff 应用。"""
+
+from __future__ import annotations
 
 import re
 

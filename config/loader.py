@@ -1,6 +1,6 @@
-from __future__ import annotations
-
 """从 Cursor、Claude Code 和 Codex 加载并合并 Skills / Hooks / MCP。"""
+
+from __future__ import annotations
 
 import os
 from dataclasses import dataclass

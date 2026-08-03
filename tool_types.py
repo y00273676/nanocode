@@ -1,6 +1,6 @@
-from __future__ import annotations
-
 """工具系统兼容 re-export。"""
+
+from __future__ import annotations
 
 from errors import FatalError, RetryableError, ToolError
 from fs_utils import safe_read, safe_readlines, safe_write

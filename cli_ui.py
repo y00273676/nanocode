@@ -1,6 +1,6 @@
-from __future__ import annotations
-
 """终端 UI 输出。"""
+
+from __future__ import annotations
 
 import os
 import re

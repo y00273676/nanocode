@@ -21,7 +21,7 @@ from registry import make_registry
 from sandbox import SandboxPolicy
 from session import SessionStore
 from snapshots import SnapshotStore
-from trace import TraceLogger
+from trace_logger import TraceLogger
 
 
 class PagingTransport:

@@ -1,11 +1,11 @@
 #!/usr/bin/env python3
-from __future__ import annotations
-
 """
 nanocode - minimal coding agent CLI
 
 Supports Skills / Hooks / MCP configs from Cursor, Claude Code, and Codex.
 """
+
+from __future__ import annotations
 
 import os
 
@@ -23,7 +23,7 @@ from session import SessionStore
 from skills import build_system_prompt
 from snapshots import SnapshotStore
 from theme import BLUE, BOLD, RED, RESET
-from trace import TraceLogger
+from trace_logger import TraceLogger
 
 __version__ = "0.2.0"
 

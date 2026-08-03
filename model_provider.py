@@ -1,6 +1,6 @@
-from __future__ import annotations
-
 """Messages API provider：运行时配置、重试、流式文本和 usage 统计。"""
+
+from __future__ import annotations
 
 import json
 import os

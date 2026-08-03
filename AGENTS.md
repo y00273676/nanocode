@@ -37,7 +37,7 @@ nanocode 是一个极简的本地终端 coding agent：零外部依赖、纯 Pyt
 | `planning.py` | 规划能力（plan-first prompt） | `prepare_user_turn()`, `after_tool_nudge()` |
 | `session.py` | 会话保存、恢复和崩溃 checkpoint | `SessionStore`, `SessionState` |
 | `metrics.py` | 完成率、工具轮次、失败恢复和 token 指标 | `Metrics` |
-| `trace.py` | 脱敏 JSONL 执行 trace | `TraceLogger` |
+| `trace_logger.py` | 脱敏 JSONL 执行 trace | `TraceLogger` |
 | `snapshots.py` | 变更快照（undo/diff 基线） | `SnapshotStore`, `SnapshotRecorder` |
 | `retry.py` | 指数退避重试 | `retry_with_backoff()`, 3 次重试 |
 | `patch_utils.py` | Unified diff 应用和生成 | `apply_unified_patch()`, `unified_diff()` |

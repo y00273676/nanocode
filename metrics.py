@@ -1,6 +1,6 @@
-from __future__ import annotations
-
 """会话级完成率、工具轮次和失败恢复指标。"""
+
+from __future__ import annotations
 
 from dataclasses import dataclass
 

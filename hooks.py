@@ -1,6 +1,6 @@
-from __future__ import annotations
-
 """Hook 运行器：统一 Cursor / Claude Code / Codex 的事件格式。"""
+
+from __future__ import annotations
 
 import json
 import os

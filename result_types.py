@@ -1,6 +1,6 @@
-from __future__ import annotations
-
 """工具执行结果的统一协议。"""
+
+from __future__ import annotations
 
 import json
 from dataclasses import dataclass, field

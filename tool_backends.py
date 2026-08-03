@@ -1,6 +1,6 @@
-from __future__ import annotations
-
 """可插拔工具执行后端。"""
+
+from __future__ import annotations
 
 from typing import Protocol
 

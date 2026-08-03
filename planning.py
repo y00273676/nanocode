@@ -1,10 +1,10 @@
-from __future__ import annotations
-
 """规划能力：复杂任务先出计划，执行中对照计划推进。
 
 不做独立规划模块——只是 prompt 注入 + agent 循环里少量状态追踪。
 计划本身存在于 messages 里，由模型读写。
 """
+
+from __future__ import annotations
 
 import re
 from dataclasses import dataclass, field

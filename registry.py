@@ -1,6 +1,6 @@
-from __future__ import annotations
-
 """统一工具注册表：内置工具 + MCP 工具 + skills 工具。"""
+
+from __future__ import annotations
 
 from hooks import HookRunner
 from mcp_manager import MCPManager

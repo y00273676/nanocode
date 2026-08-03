@@ -1,6 +1,6 @@
-from __future__ import annotations
-
 """旧 API 入口；新代码通过 model_provider 注入 provider。"""
+
+from __future__ import annotations
 
 from model_provider import ModelProvider, MessagesAPIProvider, make_default_provider
 

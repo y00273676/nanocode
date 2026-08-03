@@ -1,6 +1,6 @@
-from __future__ import annotations
-
 """Cross-tool normalized config models (Cursor / Claude Code / Codex)."""
+
+from __future__ import annotations
 
 from dataclasses import dataclass, field
 

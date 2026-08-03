@@ -1,6 +1,6 @@
-from __future__ import annotations
-
 """文件 I/O 帮助函数。"""
+
+from __future__ import annotations
 
 from errors import ToolError
 

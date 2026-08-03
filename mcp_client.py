@@ -1,10 +1,10 @@
-from __future__ import annotations
-
 """MCP 客户端：同时支持 stdio 和流式 HTTP 传输。
 
 传输层（怎么发消息、收响应）和业务层（初始化、拉工具列表、调用工具）
 已经分离开了，这样后面加新的传输方式（比如 WebSocket）时不用动业务代码。
 """
+
+from __future__ import annotations
 
 import json
 import os
