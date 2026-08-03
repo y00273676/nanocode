@@ -10,6 +10,13 @@ from fs_utils import safe_read, safe_write
 from result_types import ToolResult
 
 
+class _BaselineMissing:
+    pass
+
+
+_BASELINE_MISSING = _BaselineMissing()
+
+
 class SnapshotRecorder(Protocol):
     """快照记录抽象，供工具与 agent 循环注入。"""
 
@@ -20,7 +27,7 @@ class SnapshotRecorder(Protocol):
     def record_file(self, path: str) -> None: ...
     def record_bash(self, cmd: str) -> None: ...
     def undo(self) -> ToolResult: ...
-    def baseline(self, path: str): ...
+    def baseline(self, path: str) -> str | None | _BaselineMissing: ...
     def clear(self) -> None: ...
 
 
@@ -127,12 +134,6 @@ class SnapshotStore:
                 return _BASELINE_MISSING
             return self._baselines[abs_path]
 
-
-class _BaselineMissing:
-    pass
-
-
-_BASELINE_MISSING = _BaselineMissing()
 
 _store: SnapshotStore | None = None
 

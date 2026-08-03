@@ -8,9 +8,9 @@ import json
 import os
 import re
 import threading
+from typing import Any
 
 from fs_utils import safe_append
-
 
 _SECRET_KEY = re.compile(
     r"(?:api[_-]?key|token|secret|password|authorization|cookie|credential|private[_-]?key)",
@@ -31,7 +31,7 @@ class TraceLogger:
         self._lock = threading.Lock()
 
     @classmethod
-    def from_env(cls, cwd: str) -> "TraceLogger":
+    def from_env(cls, cwd: str) -> TraceLogger:
         configured = os.environ.get("NANOCODE_TRACE_FILE")
         if configured:
             return cls(configured)
@@ -63,7 +63,7 @@ class TraceLogger:
         """保留接口，JSONL 每次 record 已经原子追加。"""
 
 
-def _redact(value, *, key: str = ""):
+def _redact(value: Any, *, key: str = "") -> Any:
     if _SECRET_KEY.search(key):
         return "[REDACTED]"
     if isinstance(value, dict):

@@ -2,8 +2,9 @@
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from dataclasses import dataclass, field
-from typing import Any, Callable, Union
+from typing import Any
 
 from errors import FatalError
 from result_types import ToolResult, normalize_handler_result
@@ -50,7 +51,7 @@ class SideEffectMetadata:
     description: str = ""
 
 
-Handler = Callable[[dict], Union[str, ToolResult]]
+Handler = Callable[[dict], str | ToolResult]
 
 
 @dataclass

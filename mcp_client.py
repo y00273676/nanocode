@@ -10,12 +10,13 @@ import json
 import os
 import queue
 import selectors
-import urllib.error
-import urllib.request
 import subprocess
 import threading
 import time
-from typing import Callable, Protocol
+import urllib.error
+import urllib.request
+from collections.abc import Callable
+from typing import Protocol
 
 from config.normalize import NormalizedMCPServer
 from errors import FatalError
@@ -271,18 +272,19 @@ class StdioTransport:
     def _readline_with_timeout(self, timeout: float) -> str:
         if not self._proc or not self._proc.stdout:
             raise RuntimeError("MCP process not running")
+        stdout = self._proc.stdout
         if timeout <= 0:
             raise TimeoutError(f"MCP request timed out after {self._timeout}s")
 
         if os.name == "posix":
             try:
                 with selectors.DefaultSelector() as selector:
-                    selector.register(self._proc.stdout, selectors.EVENT_READ)
+                    selector.register(stdout, selectors.EVENT_READ)
                     if not selector.select(timeout):
                         raise TimeoutError(
                             f"MCP request timed out after {self._timeout}s"
                         )
-                    return self._proc.stdout.readline()
+                    return stdout.readline()
             except TimeoutError:
                 raise
             except (OSError, ValueError):
@@ -293,7 +295,7 @@ class StdioTransport:
 
         def read_line() -> None:
             try:
-                lines.put(self._proc.stdout.readline())
+                lines.put(stdout.readline())
             except Exception as err:
                 lines.put(f"__NANOCODE_READ_ERROR__:{err}")
 
@@ -510,12 +512,13 @@ class MCPClient:
             raise ValueError(f"MCP server {self.server.name} has no command or url")
 
     def _start_stdio(self) -> None:
+        command = self.server.command
+        if command is None:
+            raise ValueError(f"MCP server {self.server.name} has no command")
         if self._sandbox:
-            self._sandbox.check_command(
-                " ".join([self.server.command or "", *self.server.args])
-            )
+            self._sandbox.check_command(" ".join([command, *self.server.args]))
         transport = StdioTransport(
-            self.server.command,
+            command,
             self.server.args,
             self.server.env,
             sandbox=self._sandbox,
@@ -533,10 +536,13 @@ class MCPClient:
             raise
 
     def _start_http(self) -> None:
+        url = self.server.url
+        if url is None:
+            raise ValueError(f"MCP server {self.server.name} has no url")
         if self._sandbox:
-            self._sandbox.check_network(self.server.url or "")
+            self._sandbox.check_network(url)
         transport = HTTPTransport(
-            self.server.url,
+            url,
             headers=self.server.headers,
             timeout=self.server.timeout,
             notification_handler=self._handle_notification,

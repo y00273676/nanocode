@@ -2,7 +2,17 @@
 
 from __future__ import annotations
 
+from typing import Literal, overload
+
 from errors import ToolError
+
+
+@overload
+def safe_read(path: str, *, binary: Literal[False] = False) -> str: ...
+
+
+@overload
+def safe_read(path: str, *, binary: Literal[True]) -> bytes: ...
 
 
 def safe_read(path: str, *, binary: bool = False) -> str | bytes:

@@ -47,7 +47,7 @@ class PlanState:
         }
 
     @classmethod
-    def from_dict(cls, data: dict | None) -> "PlanState":
+    def from_dict(cls, data: dict | None) -> PlanState:
         data = data or {}
         steps = [
             PlanStep(str(item.get("text", "")), str(item.get("status", "pending")))
@@ -218,7 +218,7 @@ def prepare_user_turn(
     return user_input
 
 
-def tool_result_failed(content: str) -> bool:
+def tool_result_failed(content: object) -> bool:
     """判断 tool_result 是否表示步骤失败。"""
     return tool_result_is_failure(content)
 

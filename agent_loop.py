@@ -2,8 +2,8 @@
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
-from typing import Callable
 
 from cli_ui import print_tool_result
 from hooks import HookRunner
@@ -15,8 +15,8 @@ from registry import ToolRegistry
 from result_types import ToolResult
 from retry import MAX_RETRIES
 from snapshots import SnapshotRecorder
-from trace_logger import TraceLogger
 from tool_types import RetryableError
+from trace_logger import TraceLogger
 
 
 def run_tool_batch(
@@ -145,7 +145,7 @@ def run_agent_turn(
     hook_runner: HookRunner | None,
     store: SnapshotRecorder,
     call_api=None,
-    render_markdown=None,
+    render_markdown: Callable[[str], str] | None = None,
     model_provider: ModelProvider | None = None,
     plan_state: PlanState | None = None,
     metrics: Metrics | None = None,
@@ -153,6 +153,7 @@ def run_agent_turn(
     checkpoint: Callable[[], None] | None = None,
 ) -> bool:
     """执行一轮 agent 内层循环，直到模型不再请求工具。"""
+    render = render_markdown or (lambda text: text)
     while True:
         tools_schema[:] = registry.schema()
         reserved_tokens = (
@@ -182,7 +183,7 @@ def run_agent_turn(
                     nonlocal streamed
                     streamed = True
                     print(
-                        f"{CYAN}{render_markdown(text)}{RESET}",
+                        f"{CYAN}{render(text)}{RESET}",
                         end="",
                         flush=True,
                     )
@@ -224,7 +225,7 @@ def run_agent_turn(
         if not streamed:
             for block in content_blocks:
                 if block["type"] == "text":
-                    print(f"\n{CYAN}⏺{RESET} {render_markdown(block['text'])}")
+                    print(f"\n{CYAN}⏺{RESET} {render(block['text'])}")
         elif content_blocks:
             print()
 

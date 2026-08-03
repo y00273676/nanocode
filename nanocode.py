@@ -49,7 +49,8 @@ def main():
         mcp = MCPManager(cfg.mcp_servers, sandbox=sandbox)
         mcp_errors = mcp.start_all()
 
-    hook_runner and hook_runner.session_start()
+    if hook_runner:
+        hook_runner.session_start()
 
     store = SnapshotStore()
     registry = make_registry(mcp=mcp, skills=cfg.skills, store=store, sandbox=sandbox)
@@ -148,8 +149,10 @@ def main():
         session_store.save(ctx.messages, ctx.plan_state, metadata=metrics.to_dict())
         trace.record("session_end", metrics=metrics.to_dict())
         trace.close()
-        hook_runner and hook_runner.session_end()
-        mcp and mcp.shutdown()
+        if hook_runner:
+            hook_runner.session_end()
+        if mcp:
+            mcp.shutdown()
 
 
 if __name__ == "__main__":

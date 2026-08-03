@@ -13,7 +13,7 @@ from fs_utils import safe_read, safe_readlines, safe_write
 from patch_utils import apply_unified_patch, unified_diff
 from result_types import ToolResult
 from sandbox import SandboxPolicy, SandboxViolation
-from snapshots import SnapshotRecorder, _BASELINE_MISSING
+from snapshots import _BASELINE_MISSING, SnapshotRecorder
 from theme import DIM, RESET
 from tool_spec import BACKEND_BUILTIN, HookBinding, Param, SideEffectMetadata, Tool
 
@@ -187,6 +187,7 @@ def make_builtin_tools(
                 "no_baseline",
                 "no baseline for this file (no prior write/edit recorded)",
             )
+        assert baseline is None or isinstance(baseline, str)
         current = safe_read(path)
         return ToolResult.success(unified_diff(baseline, current, path))
 

@@ -6,12 +6,12 @@ import json
 import os
 import urllib.error
 import urllib.request
+from collections.abc import Callable
 from dataclasses import dataclass
-from typing import Callable, Protocol
+from typing import Protocol
 
 from errors import RetryableError
 from retry import retry_with_backoff
-
 
 TextCallback = Callable[[str], None]
 

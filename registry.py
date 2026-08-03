@@ -2,16 +2,17 @@
 
 from __future__ import annotations
 
+from config.normalize import NormalizedSkill
+from errors import FatalError, RetryableError, ToolError
 from hooks import HookRunner
 from mcp_manager import MCPManager
-from config.normalize import NormalizedSkill
-from retry import retry_with_backoff
 from result_types import (
     ToolResult,
     format_fatal_result,
     format_tool_error,
     parse_tool_result_text,
 )
+from retry import retry_with_backoff
 from sandbox import SandboxPolicy
 from snapshots import SnapshotRecorder, SnapshotStore
 from tool_backends import (
@@ -28,9 +29,7 @@ from tool_spec import (
     SideEffectMetadata,
     Tool,
 )
-from errors import FatalError, RetryableError, ToolError
 from tools_builtin import make_builtin_tools
-
 
 _SKILL_TOOLS: list[Tool] = [
     Tool(
@@ -147,7 +146,7 @@ class ToolRegistry:
             )
 
         if hooks:
-            args, deny = hooks.before_tool(tool, args)
+            updated_args, deny = hooks.before_tool(tool, args)
             if deny:
                 result = format_fatal_result(
                     "hook_denied",
@@ -156,10 +155,11 @@ class ToolRegistry:
                 )
                 hooks.after_tool(tool, args or {}, result.to_model_text())
                 return result
-            if args is None:
+            if updated_args is None:
                 result = format_fatal_result("hook_denied", "denied by hook")
                 hooks.after_tool(tool, {}, result.to_model_text())
                 return result
+            args = updated_args
 
         try:
             args = tool.validate_args(args)

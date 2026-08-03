@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import json
 from dataclasses import dataclass, field
-from typing import Any, Union
+from typing import Any
 
 
 @dataclass
@@ -111,7 +111,7 @@ class ToolResult:
         return block
 
 
-def normalize_handler_result(result: Union[str, ToolResult]) -> ToolResult:
+def normalize_handler_result(result: str | ToolResult) -> ToolResult:
     """把 handler 返回值统一成 ToolResult。"""
     if isinstance(result, ToolResult):
         return result

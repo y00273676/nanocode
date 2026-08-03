@@ -5,11 +5,11 @@ from __future__ import annotations
 from typing import Protocol
 
 from config.normalize import NormalizedSkill
+from errors import FatalError
 from mcp_manager import MCPManager
 from result_types import ToolResult, normalize_handler_result
 from skills import find_skill_matches, list_skills_text, load_skill_body
 from tool_spec import BACKEND_BUILTIN, BACKEND_MCP, BACKEND_SKILL, Tool
-from errors import FatalError
 
 
 class ToolBackend(Protocol):

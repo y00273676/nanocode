@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from model_provider import ModelProvider, MessagesAPIProvider, make_default_provider
+from model_provider import MessagesAPIProvider, ModelProvider, make_default_provider
 
 
 def call_api(messages, system_prompt, tools_schema):

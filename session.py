@@ -30,7 +30,7 @@ class SessionState:
         }
 
     @classmethod
-    def from_dict(cls, data: Mapping[str, object]) -> "SessionState":
+    def from_dict(cls, data: Mapping[str, object]) -> SessionState:
         """严格恢复会话字段，并兼容缺失或显式 null 的旧字段。"""
         if not isinstance(data, Mapping):
             raise ValueError("session state must be an object")
@@ -110,7 +110,7 @@ class SessionStore:
         self.path = os.path.realpath(os.path.abspath(os.path.expanduser(path)))
 
     @classmethod
-    def from_env(cls, cwd: str) -> "SessionStore":
+    def from_env(cls, cwd: str) -> SessionStore:
         configured = os.environ.get("NANOCODE_SESSION_FILE")
         if configured:
             return cls(configured)

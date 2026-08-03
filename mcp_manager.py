@@ -25,7 +25,7 @@ class MCPManager:
         cls,
         servers: list[NormalizedMCPServer],
         sandbox: SandboxPolicy | None = None,
-    ) -> "MCPManager":
+    ) -> MCPManager:
         mgr = cls(servers, sandbox=sandbox)
         mgr.start_all()
         return mgr

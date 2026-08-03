@@ -2,16 +2,18 @@
 
 from __future__ import annotations
 
-from typing import Callable
+from collections.abc import Callable
 
+from config.loader import NanocodeConfig
 from hooks import HookRunner, list_hooks_text
 from mcp_manager import MCPManager
-from model_provider import ModelProvider
 from memory import maybe_compress
 from metrics import Metrics
+from model_provider import ModelProvider
 from planning import PlanState, format_plan
-from session import SessionStore
+from registry import ToolRegistry
 from sandbox import SandboxPolicy
+from session import SessionStore
 from snapshots import SnapshotRecorder
 from theme import GREEN, RED, RESET
 from trace_logger import TraceLogger
@@ -23,10 +25,10 @@ class CommandContext:
     def __init__(self) -> None:
         self.messages: list[dict] = []
         self.should_exit = False
-        self.cfg = None
+        self.cfg: NanocodeConfig | None = None
         self.hook_runner: HookRunner | None = None
         self.mcp: MCPManager | None = None
-        self.registry = None
+        self.registry: ToolRegistry | None = None
         self.store: SnapshotRecorder | None = None
         self.sandbox: SandboxPolicy | None = None
         self.provider: ModelProvider | None = None
@@ -141,11 +143,17 @@ def _status_cmd(ctx: CommandContext, args: str):
 def _skills_cmd(ctx: CommandContext, args: str):
     from skills import list_skills_text
 
+    if ctx.cfg is None:
+        print(f"{RED}⏺ Configuration is not ready{RESET}")
+        return
     print(list_skills_text(ctx.cfg.skills))
 
 
 @command("/hooks")
 def _hooks_cmd(ctx: CommandContext, args: str):
+    if ctx.cfg is None:
+        print(f"{RED}⏺ Configuration is not ready{RESET}")
+        return
     print(list_hooks_text(ctx.cfg.hooks))
 
 
@@ -156,6 +164,9 @@ def _skill_cmd(ctx: CommandContext, args: str):
     name = args.strip()
     if not name:
         print(f"{RED}⏺ Usage: /skill <name>{RESET}")
+        return
+    if ctx.cfg is None:
+        print(f"{RED}⏺ Configuration is not ready{RESET}")
         return
     match = next((s for s in ctx.cfg.skills if s.name == name or s.id == name), None)
     if not match:

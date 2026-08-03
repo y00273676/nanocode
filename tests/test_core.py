@@ -17,7 +17,7 @@ from planning import (
     tool_result_failed,
 )
 from registry import make_registry
-from result_types import ToolResult, format_fatal_result
+from result_types import format_fatal_result
 from retry import retry_with_backoff
 from snapshots import SnapshotStore
 from tool_spec import HookBinding

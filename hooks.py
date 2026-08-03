@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import os
 import subprocess
+from typing import Any
 
 from config.adapters.common import matcher_matches
 from config.normalize import NormalizedHook
@@ -108,7 +109,9 @@ class HookRunner:
             if self.sandbox:
                 self.sandbox.check_command(hook.command)
                 cwd = self.sandbox.resolve_path(cwd)
-                process_kwargs = self.sandbox.child_process_kwargs(cwd=cwd)
+                process_kwargs: dict[str, Any] = self.sandbox.child_process_kwargs(
+                    cwd=cwd
+                )
             else:
                 process_kwargs = {"cwd": cwd}
             proc = subprocess.run(
@@ -200,9 +203,12 @@ class HookRunner:
         return args, None
 
     def before_tool(self, tool: Tool, args: dict) -> tuple[dict | None, str | None]:
-        args, deny = self._run_declared_hooks(tool.before_hooks, tool, args)
+        updated_args, deny = self._run_declared_hooks(tool.before_hooks, tool, args)
         if deny:
             return None, deny
+        if updated_args is None:
+            return None, "denied by hook"
+        args = updated_args
 
         result = self.run(
             "pre_tool_use",

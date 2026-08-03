@@ -3,7 +3,7 @@ from __future__ import annotations
 import unittest
 
 from memory import maybe_compress
-from planning import PlanState, format_plan, parse_plan
+from planning import format_plan, parse_plan
 
 
 class TestPlanState(unittest.TestCase):

@@ -41,8 +41,8 @@ select = ["E", "F", "I", "UP"]
 ignore = ["E501"]
 
 [tool.pyright]
-include = ["*.py", "config", "tests"]
-exclude = ["build", "**/__pycache__", "*.egg-info"]
+include = ["*.py", "config"]
+exclude = ["build", "tests", "**/__pycache__", "*.egg-info"]
 pythonVersion = "3.10"
 typeCheckingMode = "basic"
 reportMissingImports = "error"

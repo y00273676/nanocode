@@ -5,11 +5,11 @@ import json
 import os
 import sys
 import tempfile
-import urllib.error
 import unittest
-from unittest import mock
+import urllib.error
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from threading import Thread
+from unittest import mock
 
 from agent_loop import run_agent_turn
 from config.normalize import NormalizedMCPServer
@@ -18,7 +18,6 @@ from mcp_client import HTTPTransport, MCPClient, StdioTransport
 from metrics import Metrics
 from model_provider import MessagesAPIProvider
 from registry import make_registry
-from sandbox import SandboxPolicy
 from session import SessionStore
 from snapshots import SnapshotStore
 from trace_logger import TraceLogger

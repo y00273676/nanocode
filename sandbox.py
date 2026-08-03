@@ -4,8 +4,8 @@ from __future__ import annotations
 
 import os
 import re
+from collections.abc import Callable
 from dataclasses import dataclass
-from typing import Callable
 
 from errors import FatalError
 
@@ -80,7 +80,7 @@ class SandboxPolicy:
         object.__setattr__(self, "allowed_paths", (root, *extras))
 
     @classmethod
-    def from_env(cls, cwd: str) -> "SandboxPolicy":
+    def from_env(cls, cwd: str) -> SandboxPolicy:
         """从环境变量创建会话策略，默认保持兼容模式。"""
         mode = os.environ.get("NANOCODE_SANDBOX", "off").strip().lower()
         if mode == "on":

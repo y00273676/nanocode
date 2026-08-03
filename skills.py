@@ -3,7 +3,7 @@
 import glob as globlib
 import os
 
-from config.adapters.common import expand_path, parse_frontmatter
+from config.adapters.common import expand_path
 from config.normalize import NormalizedSkill
 
 
