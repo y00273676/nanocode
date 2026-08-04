@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import os
 import re
+import shutil
 
 from mcp_manager import MCPManager
 from model_provider import ModelProvider
@@ -12,7 +13,8 @@ from theme import BOLD, DIM, GREEN, RED, RESET
 
 
 def separator() -> str:
-    return f"{DIM}{'─' * min(os.get_terminal_size().columns, 80)}{RESET}"
+    columns = shutil.get_terminal_size(fallback=(80, 24)).columns
+    return f"{DIM}{'─' * min(columns, 80)}{RESET}"
 
 
 def render_markdown(text: str) -> str:
@@ -53,7 +55,8 @@ def print_status(
     print(
         f"{DIM}providers: {providers} | skills: {len(cfg.skills)} | "
         f"hooks: {len(cfg.hooks)} | mcp: {mcp_count} | "
-        f"sandbox: {(sandbox.mode if sandbox else 'off')}{RESET}\n"
+        f"sandbox: {(sandbox.mode if sandbox else 'off')} | "
+        f"os-isolation: {(sandbox.os_isolation_status if sandbox else 'none (disabled)')}{RESET}\n"
     )
     if provider:
         usage = provider.usage

@@ -5,6 +5,8 @@ import os
 
 from config.adapters.common import expand_path
 from config.normalize import NormalizedSkill
+from errors import ToolError
+from fs_utils import safe_read
 
 
 def load_instructions(cwd: str) -> str:
@@ -24,9 +26,9 @@ def load_instructions(cwd: str) -> str:
         if os.path.isfile(path):
             try:
                 parts.append(
-                    f"<!-- {os.path.basename(path)} -->\n{open(path).read().strip()}"
+                    f"<!-- {os.path.basename(path)} -->\n{safe_read(path).strip()}"
                 )
-            except OSError:
+            except (OSError, ToolError):
                 pass
 
     rule_globs = [
@@ -36,8 +38,8 @@ def load_instructions(cwd: str) -> str:
     for pattern in rule_globs:
         for path in sorted(globlib.glob(pattern)):
             try:
-                parts.append(f"<!-- {path} -->\n{open(path).read().strip()}")
-            except OSError:
+                parts.append(f"<!-- {path} -->\n{safe_read(path).strip()}")
+            except (OSError, ToolError):
                 pass
 
     return "\n\n".join(parts)

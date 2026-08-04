@@ -17,7 +17,16 @@ class ToolError(Exception):
 class RetryableError(ToolError):
     """可重试错误：网络超时、5xx、rate limit 等。"""
 
-    pass
+    def __init__(
+        self,
+        message: str,
+        *,
+        retry_after: float | None = None,
+        error_type: str = "retryable",
+        suggestion: str = "",
+    ):
+        super().__init__(message, error_type=error_type, suggestion=suggestion)
+        self.retry_after = retry_after
 
 
 class FatalError(ToolError):

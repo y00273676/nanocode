@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+import time
 import urllib.error
 import urllib.request
 from collections.abc import Callable, Mapping
@@ -11,7 +12,7 @@ from dataclasses import dataclass
 from typing import Protocol
 
 from errors import RetryableError
-from retry import retry_with_backoff
+from retry import RetryObserver, retry_with_backoff
 
 TextCallback = Callable[[str], None]
 
@@ -52,6 +53,38 @@ class ModelProvider(Protocol):
     ) -> dict: ...
 
 
+@dataclass
+class CircuitBreaker:
+    """连续故障时短暂阻断 provider，避免故障放大。"""
+
+    failure_threshold: int = 5
+    cooldown_seconds: float = 30.0
+    failures: int = 0
+    opened_at: float | None = None
+
+    def before_request(self) -> None:
+        if self.opened_at is None:
+            return
+        remaining = self.cooldown_seconds - (time.monotonic() - self.opened_at)
+        if remaining > 0:
+            raise RetryableError(
+                "provider circuit is open",
+                retry_after=remaining,
+                error_type="circuit_open",
+            )
+        self.failures = 0
+        self.opened_at = None
+
+    def record_success(self) -> None:
+        self.failures = 0
+        self.opened_at = None
+
+    def record_failure(self) -> None:
+        self.failures += 1
+        if self.failures >= self.failure_threshold:
+            self.opened_at = time.monotonic()
+
+
 class MessagesAPIProvider:
     """Anthropic/OpenRouter Messages API 的标准库实现。"""
 
@@ -63,6 +96,7 @@ class MessagesAPIProvider:
         model: str,
         timeout: float = 120.0,
         openrouter: bool = False,
+        circuit_breaker: CircuitBreaker | None = None,
     ) -> None:
         self.endpoint = endpoint
         self.api_key = api_key
@@ -70,6 +104,12 @@ class MessagesAPIProvider:
         self.timeout = timeout
         self.openrouter = openrouter
         self.usage = UsageStats()
+        self.retry_observer: RetryObserver | None = None
+        self.circuit_breaker = circuit_breaker or CircuitBreaker()
+
+    def set_retry_observer(self, observer: RetryObserver | None) -> None:
+        """设置当前模型请求的退避审计回调。"""
+        self.retry_observer = observer
 
     def complete(
         self,
@@ -79,6 +119,26 @@ class MessagesAPIProvider:
         *,
         on_text: TextCallback | None = None,
     ) -> dict:
+        self.circuit_breaker.before_request()
+        try:
+            result = self._complete(
+                messages, system_prompt, tools_schema, on_text=on_text
+            )
+        except RetryableError:
+            self.circuit_breaker.record_failure()
+            raise
+        self.circuit_breaker.record_success()
+        return result
+
+    def _complete(
+        self,
+        messages: list[dict],
+        system_prompt: str,
+        tools_schema: list[dict],
+        *,
+        on_text: TextCallback | None = None,
+    ) -> dict:
+        """执行一次包含内部重试的 Messages API 请求。"""
         payload = {
             "model": self.model,
             "max_tokens": 8192,
@@ -95,6 +155,7 @@ class MessagesAPIProvider:
             payload["stream"] = True
             response = retry_with_backoff(
                 lambda: self._open(payload),
+                on_retry=self.retry_observer,
             )
             try:
                 result = self._consume_stream(response, on_text)
@@ -104,7 +165,9 @@ class MessagesAPIProvider:
             return result
 
         payload["stream"] = False
-        response = retry_with_backoff(lambda: self._open(payload))
+        response = retry_with_backoff(
+            lambda: self._open(payload), on_retry=self.retry_observer
+        )
         try:
             data = json.loads(response.read())
         finally:
@@ -132,7 +195,15 @@ class MessagesAPIProvider:
         except urllib.error.HTTPError as err:
             try:
                 if err.code in (408, 409, 425, 429, 500, 502, 503, 504):
-                    raise RetryableError(f"HTTP {err.code}: {err.reason}") from err
+                    raise RetryableError(
+                        f"HTTP {err.code}: {err.reason}",
+                        retry_after=_retry_after_seconds(
+                            err.headers.get("Retry-After")
+                        ),
+                        error_type="rate_limit"
+                        if err.code == 429
+                        else "provider_unavailable",
+                    ) from err
                 body = err.read().decode(errors="replace")
                 raise RuntimeError(f"HTTP {err.code}: {body}") from err
             finally:
@@ -360,6 +431,52 @@ class MessagesAPIProvider:
                     pass
 
 
+class FallbackProvider:
+    """主 provider 不可用时按顺序切换到备用 provider。"""
+
+    def __init__(self, providers: list[ModelProvider]) -> None:
+        if not providers:
+            raise ValueError("at least one provider is required")
+        self.providers = providers
+        self.model = " -> ".join(provider.model for provider in providers)
+        self.usage = UsageStats()
+
+    def complete(
+        self,
+        messages: list[dict],
+        system_prompt: str,
+        tools_schema: list[dict],
+        *,
+        on_text: TextCallback | None = None,
+    ) -> dict:
+        last_error: RetryableError | None = None
+        for provider in self.providers:
+            emitted = False
+
+            def forward_text(text: str) -> None:
+                nonlocal emitted
+                emitted = True
+                if on_text:
+                    on_text(text)
+
+            try:
+                result = provider.complete(
+                    messages,
+                    system_prompt,
+                    tools_schema,
+                    on_text=forward_text if on_text else None,
+                )
+            except RetryableError as err:
+                if emitted:
+                    raise
+                last_error = err
+                continue
+            self.usage.add(result.get("usage"))
+            return result
+        assert last_error is not None
+        raise last_error
+
+
 def _next_block_index(blocks: dict[int, dict]) -> int:
     """返回不与已有 content block 冲突的新索引。"""
     return max(blocks, default=-1) + 1
@@ -382,6 +499,17 @@ def _valid_stream_blocks(blocks: dict[int, dict]) -> list[dict]:
     return valid
 
 
+def _retry_after_seconds(value: str | None) -> float | None:
+    """解析 Retry-After 秒数；HTTP 日期交给指数退避处理。"""
+    if not value:
+        return None
+    try:
+        seconds = float(value)
+    except ValueError:
+        return None
+    return max(0.0, seconds)
+
+
 def _iter_sse(response):
     event_name = "message"
     data_lines: list[str] = []
@@ -401,25 +529,37 @@ def _iter_sse(response):
         yield event_name, "\n".join(data_lines)
 
 
-def make_default_provider() -> MessagesAPIProvider:
+def make_default_provider() -> ModelProvider:
     """在调用时读取环境变量，创建默认 provider。"""
     openrouter_key = os.environ.get("OPENROUTER_API_KEY", "")
     anthropic_key = os.environ.get("ANTHROPIC_API_KEY", "")
+    providers: list[ModelProvider] = []
     if openrouter_key:
-        return MessagesAPIProvider(
-            endpoint=os.environ.get(
-                "OPENROUTER_API_URL", "https://openrouter.ai/api/v1/messages"
-            ),
-            api_key=openrouter_key,
-            model=os.environ.get("MODEL", "anthropic/claude-opus-4.5"),
-            timeout=float(os.environ.get("API_TIMEOUT", "120")),
-            openrouter=True,
+        providers.append(
+            MessagesAPIProvider(
+                endpoint=os.environ.get(
+                    "OPENROUTER_API_URL", "https://openrouter.ai/api/v1/messages"
+                ),
+                api_key=openrouter_key,
+                model=os.environ.get(
+                    "OPENROUTER_MODEL",
+                    os.environ.get("MODEL", "anthropic/claude-opus-4.5"),
+                ),
+                timeout=float(os.environ.get("API_TIMEOUT", "120")),
+                openrouter=True,
+            )
         )
-    return MessagesAPIProvider(
-        endpoint=os.environ.get(
-            "ANTHROPIC_API_URL", "https://api.anthropic.com/v1/messages"
-        ),
-        api_key=anthropic_key,
-        model=os.environ.get("MODEL", "claude-opus-4-5"),
-        timeout=float(os.environ.get("API_TIMEOUT", "120")),
-    )
+    if anthropic_key or not providers:
+        providers.append(
+            MessagesAPIProvider(
+                endpoint=os.environ.get(
+                    "ANTHROPIC_API_URL", "https://api.anthropic.com/v1/messages"
+                ),
+                api_key=anthropic_key,
+                model=os.environ.get(
+                    "ANTHROPIC_MODEL", os.environ.get("MODEL", "claude-opus-4-5")
+                ),
+                timeout=float(os.environ.get("API_TIMEOUT", "120")),
+            )
+        )
+    return providers[0] if len(providers) == 1 else FallbackProvider(providers)

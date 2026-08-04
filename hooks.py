@@ -10,7 +10,7 @@ from typing import Any
 from config.adapters.common import matcher_matches
 from config.normalize import NormalizedHook
 from result_types import tool_result_is_failure
-from sandbox import SandboxPolicy, SandboxViolation
+from sandbox import OSIsolationUnavailable, SandboxPolicy, SandboxViolation
 from tool_spec import HookBinding, Tool
 
 
@@ -106,23 +106,36 @@ class HookRunner:
 
         cwd = hook.cwd or self.project_cwd
         try:
-            if self.sandbox:
+            if self.sandbox is not None:
                 self.sandbox.check_command(hook.command)
-                cwd = self.sandbox.resolve_path(cwd)
+                cwd = self.sandbox.resolve_path(cwd) if self.sandbox.enabled else cwd
                 process_kwargs: dict[str, Any] = self.sandbox.child_process_kwargs(
                     cwd=cwd
                 )
+                command = None
+                if self.sandbox.os_isolation.strip().lower() != "none":
+                    command = self.sandbox.wrap_os_command(
+                        ["/bin/sh", "-lc", hook.command],
+                        cwd=process_kwargs.get("cwd", cwd),
+                        env=process_kwargs.get("env", dict(os.environ)),
+                    )
+                if command:
+                    process_kwargs["shell"] = False
+                    process_kwargs.setdefault("cwd", cwd)
             else:
                 process_kwargs = {"cwd": cwd}
+                command = None
             proc = subprocess.run(
-                hook.command,
-                shell=True,
+                command or hook.command,
+                shell=not bool(command),
                 input=json.dumps(payload),
                 capture_output=True,
                 text=True,
                 timeout=hook.timeout or 30,
                 **process_kwargs,
             )
+        except OSIsolationUnavailable as err:
+            return {"permission": "deny", "agent_message": str(err)}
         except SandboxViolation as err:
             if hook.fail_closed:
                 return {"permission": "deny", "agent_message": str(err)}

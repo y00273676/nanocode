@@ -8,6 +8,24 @@ from collections.abc import Callable
 from dataclasses import dataclass
 
 from errors import FatalError
+from os_isolation import select_os_isolation
+
+DEFAULT_CHILD_ENV = (
+    "PATH",
+    "HOME",
+    "USER",
+    "LOGNAME",
+    "SHELL",
+    "TMPDIR",
+    "TEMP",
+    "TMP",
+    "LANG",
+    "LC_ALL",
+    "TERM",
+    "COLORTERM",
+    "PYTHONPATH",
+    "VIRTUAL_ENV",
+)
 
 
 class SandboxViolation(FatalError):
@@ -15,6 +33,17 @@ class SandboxViolation(FatalError):
 
     def __init__(self, message: str, *, suggestion: str = ""):
         super().__init__(message, error_type="sandbox_denied", suggestion=suggestion)
+
+
+class OSIsolationUnavailable(FatalError):
+    """显式请求的 OS 隔离后端在当前主机不可用。"""
+
+    def __init__(self, message: str):
+        super().__init__(
+            message,
+            error_type="os_sandbox_unavailable",
+            suggestion="Install the requested backend or set NANOCODE_OS_SANDBOX=none",
+        )
 
 
 def _env_int(name: str, default: int | None) -> int | None:
@@ -48,6 +77,13 @@ def _env_paths(name: str) -> tuple[str, ...]:
     )
 
 
+def _env_csv(name: str) -> tuple[str, ...]:
+    """读取逗号分隔的环境变量名白名单。"""
+    return tuple(
+        item.strip() for item in os.environ.get(name, "").split(",") if item.strip()
+    )
+
+
 @dataclass(frozen=True)
 class SandboxPolicy:
     """描述一次 nanocode 会话允许使用的本地执行边界。"""
@@ -62,12 +98,17 @@ class SandboxPolicy:
     max_processes: int | None = None
     max_file_size_bytes: int | None = None
     network_mode: str = "allow"
+    child_env_allowlist: tuple[str, ...] = DEFAULT_CHILD_ENV
+    os_isolation: str = "none"
+    os_sandbox_docker_image: str | None = None
 
     def __post_init__(self) -> None:
         if self.mode not in {"off", "workspace", "strict"}:
             raise ValueError(f"unknown sandbox mode: {self.mode}")
         if self.network_mode not in {"allow", "deny"}:
             raise ValueError(f"unknown sandbox network mode: {self.network_mode}")
+        if not self.os_isolation.strip():
+            raise ValueError("os isolation backend must not be empty")
 
         root = os.path.realpath(
             os.path.abspath(os.path.expanduser(self.workspace_root))
@@ -81,8 +122,8 @@ class SandboxPolicy:
 
     @classmethod
     def from_env(cls, cwd: str) -> SandboxPolicy:
-        """从环境变量创建会话策略，默认保持兼容模式。"""
-        mode = os.environ.get("NANOCODE_SANDBOX", "off").strip().lower()
+        """从环境变量创建会话策略，默认限制工作区并优先使用 OS 隔离。"""
+        mode = os.environ.get("NANOCODE_SANDBOX", "workspace").strip().lower()
         if mode == "on":
             mode = "workspace"
         root = os.environ.get("NANOCODE_SANDBOX_ROOT", cwd)
@@ -108,6 +149,14 @@ class SandboxPolicy:
             max_processes=_env_int("NANOCODE_SANDBOX_MAX_PROCESSES", None),
             max_file_size_bytes=file_mb * 1024 * 1024 if file_mb else None,
             network_mode=network_mode,
+            child_env_allowlist=tuple(
+                dict.fromkeys(
+                    (*DEFAULT_CHILD_ENV, *_env_csv("NANOCODE_SANDBOX_ENV_ALLOW"))
+                )
+            ),
+            os_isolation=os.environ.get("NANOCODE_OS_SANDBOX", "auto"),
+            os_sandbox_docker_image=os.environ.get("NANOCODE_OS_SANDBOX_DOCKER_IMAGE")
+            or None,
         )
 
     @property
@@ -117,6 +166,46 @@ class SandboxPolicy:
     def __bool__(self) -> bool:
         """让 off 策略在各执行入口表现为未启用。"""
         return self.enabled
+
+    @property
+    def os_isolation_status(self) -> str:
+        """返回 UI 可展示的 OS 隔离选择状态。"""
+        selection = select_os_isolation(
+            self.os_isolation, docker_image=self.os_sandbox_docker_image
+        )
+        return f"{selection.requested} ({selection.detail})"
+
+    def wrap_os_command(
+        self,
+        argv: list[str],
+        *,
+        cwd: str | None = None,
+        env: dict[str, str] | None = None,
+    ) -> list[str] | None:
+        """按配置包装 argv；显式不可用后端拒绝降级执行。"""
+        selection = select_os_isolation(
+            self.os_isolation, docker_image=self.os_sandbox_docker_image
+        )
+        if not selection.active:
+            if selection.requested != "none" and selection.requested != "auto":
+                raise OSIsolationUnavailable(
+                    f"requested OS isolation backend '{selection.requested}' is unavailable: "
+                    f"{selection.detail}"
+                )
+            return None
+        backend = selection.backend
+        if backend is None:
+            return None
+        command_cwd = self.resolve_path(cwd or self.workspace_root)
+        return backend.wrap(
+            argv,
+            workspace_root=self.workspace_root,
+            allowed_paths=self.allowed_paths,
+            cwd=command_cwd,
+            env=env or dict(os.environ),
+            network_mode=self.network_mode,
+            max_processes=self.max_processes,
+        )
 
     def _candidate(self, path: str, *, base: str | None = None) -> str:
         if not isinstance(path, str) or not path:
@@ -210,15 +299,22 @@ class SandboxPolicy:
         *,
         cwd: str | None = None,
         env: dict[str, str] | None = None,
+        extra_env_keys: tuple[str, ...] = (),
         start_new_session: bool = True,
     ) -> dict:
         """生成受策略约束的 subprocess 参数。"""
         if not self.enabled:
             return {}
 
+        source_env = env or os.environ
+        allowed_env = {
+            key: source_env[key]
+            for key in (*self.child_env_allowlist, *extra_env_keys)
+            if key in source_env
+        }
         kwargs: dict = {
             "cwd": self.resolve_path(cwd or self.workspace_root),
-            "env": dict(env or os.environ),
+            "env": allowed_env,
             "start_new_session": start_new_session,
         }
         kwargs["env"]["NANOCODE_SANDBOX_ACTIVE"] = "1"

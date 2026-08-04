@@ -198,9 +198,27 @@ class StdioTransport:
             "text": True,
             "env": full_env,
         }
-        if self._sandbox:
-            popen_kwargs.update(self._sandbox.child_process_kwargs(env=full_env))
-        self._proc = subprocess.Popen([self._command, *self._args], **popen_kwargs)
+        if self._sandbox is not None:
+            popen_kwargs.update(
+                self._sandbox.child_process_kwargs(
+                    env=full_env,
+                    extra_env_keys=tuple(self._env),
+                )
+            )
+            command = None
+            if self._sandbox.os_isolation.strip().lower() != "none":
+                command = self._sandbox.wrap_os_command(
+                    [self._command, *self._args],
+                    cwd=popen_kwargs.get("cwd", self._sandbox.workspace_root),
+                    env=popen_kwargs.get("env", full_env),
+                )
+                if command:
+                    popen_kwargs.setdefault("cwd", self._sandbox.workspace_root)
+        else:
+            command = None
+        self._proc = subprocess.Popen(
+            command or [self._command, *self._args], **popen_kwargs
+        )
         self._stderr_thread = threading.Thread(
             target=self._drain_stderr,
             name="nanocode-mcp-stderr",

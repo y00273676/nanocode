@@ -17,6 +17,7 @@ from errors import RetryableError
 from mcp_client import HTTPTransport, MCPClient, StdioTransport
 from metrics import Metrics
 from model_provider import MessagesAPIProvider
+from nanocode_version import __version__
 from registry import make_registry
 from session import SessionStore
 from snapshots import SnapshotStore
@@ -104,7 +105,7 @@ class TestMCPReliability(unittest.TestCase):
         self.assertEqual(stdio_initialize[0], "initialize")
         self.assertEqual(http_initialize[0], "initialize")
         self.assertEqual(stdio_initialize[1], http_initialize[1])
-        self.assertEqual(stdio_initialize[1]["clientInfo"]["version"], "0.2.0")
+        self.assertEqual(stdio_initialize[1]["clientInfo"]["version"], __version__)
 
     def test_stdio_fixture_server_covers_initialize_and_call(self):
         script = (

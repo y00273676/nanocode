@@ -25,13 +25,17 @@
 
 ## 当前状态
 
-`nanocode` 现在已经可以作为一个**本地终端 coding agent 的 MVP** 使用：
+`nanocode` 现在已经具备本地生产使用所需的执行治理基线：
 
 - 会把用户输入送到 Anthropic 或 OpenRouter 的 Messages API
 - 会把模型返回的 `tool_use` 在本地执行，再把 `tool_result` 塞回上下文
 - 会自动发现项目和用户目录中的 skills、hooks、MCP 配置
 - 会在终端里展示工具执行过程、流式模型文本、usage 和执行指标
 - 会自动保存会话，支持崩溃后恢复最近一次 checkpoint
+- 有副作用的文件、Shell 和 MCP 操作执行前经过 once/session/deny 审批
+- 每个任务有工具轮次、token、时长、重复调用和无进展上限
+- 默认限制在工作区，并在可用时自动启用宿主 OS 隔离
+- 支持非交互 JSON 调用、配置诊断和脱敏 trace 回放
 
 路线图中的执行内核、MCP/provider 可靠性、任务状态、发布配置和基础 trace 已实现；暂不包含路线图明确暂缓的子 agent、向量数据库和 GUI。详见 [ROADMAP.md](ROADMAP.md)。
 
@@ -190,6 +194,8 @@ MCP server 支持两种方式：
 - 每次 agent 内层循环结束调用 `checkpoint`，自动保存最近状态。
 - 启动时若发现 checkpoint，可恢复最近一次会话。
 - `/save`、`/restore` 提供手动保存与恢复。
+- 会话目录和文件使用 `0700`/`0600` 权限，跨进程版本检查和文件锁避免静默覆盖。
+- `NANOCODE_SESSION_MAX_AGE_DAYS` 可设置保留期限；安装 `nanocode[encryption]` 后可用 Fernet 密钥进行认证加密。
 
 ## 重试
 
@@ -209,11 +215,12 @@ MCP server 支持两种方式：
 
 ### Trace
 
-`TraceLogger` 可选写入 JSONL 执行 trace，记录 `model_request` / `model_response` / `model_error` / `tool_start` / `tool_end` 等事件：
+`TraceLogger` 可选写入 JSONL 执行 trace，记录 task/turn/batch/tool 关联、审批、重试、回滚和运行终止事件：
 
 - 默认关闭，`NANOCODE_TRACE=1` 开启，输出到 `~/.nanocode/traces/<工作区哈希>.jsonl`。
 - 递归脱敏：键名匹配 `api_key`/`token`/`secret`/`password`/`authorization`/`credential` 等的字段置为 `[REDACTED]`，值匹配 `sk-...`/`Bearer ...` 的字符串也替换。
 - 每条记录带 UTC 时间戳，按行原子追加，线程安全。
+- 工具输入输出只保存脱敏摘要和哈希；trace 支持大小轮转、有限保留及 `/trace failures` 失败时间线。
 
 ## 配置
 
@@ -226,21 +233,31 @@ MCP server 支持两种方式：
 | `OPENROUTER_API_KEY` | 使用 OpenRouter 时必填，且优先于 Anthropic |
 | `OPENROUTER_API_URL` | 覆盖 OpenRouter endpoint，默认 `https://openrouter.ai/api/v1/messages` |
 | `MODEL` | 覆盖默认模型名（Anthropic 默认 `claude-opus-4-5`，OpenRouter 默认 `anthropic/claude-opus-4.5`） |
+| `ANTHROPIC_MODEL` / `OPENROUTER_MODEL` | 为主备 provider 分别指定模型 |
 | `NANOCODE_PROVIDERS` | 控制加载哪些 provider，默认 `cursor,claude,codex` |
 | `NANOCODE_TRUST_HOOKS` | 设置为 `1` 表示接受 hooks 执行 |
 | `MCP_PROTOCOL_VERSION` | 覆盖 MCP 协议版本，默认 `2025-06-18` |
 | `API_TIMEOUT` | Messages API 请求超时，默认 120 秒 |
 | `NANOCODE_SESSION_FILE` | 覆盖会话 checkpoint 文件路径 |
+| `NANOCODE_SESSION_MAX_AGE_DAYS` | 会话最大保留天数 |
+| `NANOCODE_SESSION_ENCRYPTION_KEY` | 使用 `nanocode[encryption]` 提供的 Fernet 认证加密 |
 | `NANOCODE_TRACE` | 设置为 `1` 开启 JSONL trace |
 | `NANOCODE_TRACE_FILE` | 覆盖 JSONL trace 文件路径 |
+| `NANOCODE_TRACE_MAX_BYTES` / `NANOCODE_TRACE_RETENTION` | trace 轮转大小和保留份数 |
+| `NANOCODE_APPROVAL_INTERACTIVE` | 是否允许终端收集 once/session/deny 审批 |
+| `NANOCODE_APPROVAL_FAIL_CLOSED` | 审批器不可用时是否拒绝，默认开启 |
+| `NANOCODE_MAX_TOOL_ROUNDS` | 每任务最大工具轮次，默认 50 |
+| `NANOCODE_MAX_TOKENS` | 每任务最大总 token，默认 1000000 |
+| `NANOCODE_MAX_DURATION_SECONDS` | 每任务最长时间，默认 3600 秒 |
+| `NANOCODE_MAX_COST_USD` | provider 返回费用时采用的可选费用上限 |
 
 ### 沙箱
 
-沙箱默认关闭，以保持旧脚本和旧配置的兼容性。通过 `NANOCODE_SANDBOX` 开启：
+沙箱默认使用 `workspace` 模式；可通过 `NANOCODE_SANDBOX` 调整：
 
 | 变量 | 作用 |
 |------|------|
-| `NANOCODE_SANDBOX` | `workspace` 开启工作区路径限制；`strict` 额外拦截明显的提权、主机破坏和网络命令；`off`（默认）关闭 |
+| `NANOCODE_SANDBOX` | `workspace`（默认）限制工作区；`strict` 额外拦截提权、主机破坏和网络命令；`off` 关闭 |
 | `NANOCODE_SANDBOX_ROOT` | 沙箱工作区根目录，默认是启动 nanocode 时的当前目录 |
 | `NANOCODE_SANDBOX_EXTRA_PATHS` | 额外允许访问的目录，多个路径用系统路径分隔符连接 |
 | `NANOCODE_SANDBOX_NETWORK` | `allow` 或 `deny`；`strict` 默认是 `deny`，也会拒绝远程 HTTP MCP |
@@ -250,6 +267,9 @@ MCP server 支持两种方式：
 | `NANOCODE_SANDBOX_MAX_MEMORY_MB` | POSIX 子进程虚拟内存上限，可选 |
 | `NANOCODE_SANDBOX_MAX_PROCESSES` | POSIX 子进程数量上限，可选 |
 | `NANOCODE_SANDBOX_MAX_FILE_MB` | POSIX 子进程单文件大小上限，可选 |
+| `NANOCODE_SANDBOX_ENV_ALLOW` | 额外传给子进程的环境变量名白名单 |
+| `NANOCODE_OS_SANDBOX` | `auto`（默认）、`none`、`sandbox-exec`、`bubblewrap` 或 `docker` |
+| `NANOCODE_OS_SANDBOX_DOCKER_IMAGE` | Docker 隔离后端使用的镜像 |
 
 例如，只允许 agent 操作当前项目：
 
@@ -266,7 +286,7 @@ export NANOCODE_SANDBOX_MAX_MEMORY_MB=1024
 python3 nanocode.py
 ```
 
-当前沙箱是标准库级别的策略控制，不是操作系统级安全边界。它可以阻止 nanocode 自己的文件工具越过工作区，也会拦截一批明显危险命令；但任意 Shell 脚本仍可能通过复杂间接方式访问系统资源。运行不可信代码时，仍应配合容器或操作系统级进程隔离。
+标准库策略负责路径、命令和资源上限；OS backend 进一步包装 bash、hooks 和 stdio MCP。`auto` 在宿主没有可用 backend 时会明确显示降级状态，显式指定而不可用则 fail-closed。
 
 ### 提供商
 
@@ -292,6 +312,15 @@ nanocode
 ```bash
 nanocode --version
 ```
+
+生产脚本可先诊断配置，再执行单次 JSON 任务：
+
+```bash
+nanocode --diagnose
+nanocode --prompt "修复测试并报告结果" --json
+```
+
+退出码固定为：`0` 成功、`1` 内部错误、`2` 参数错误、`3` 配置错误、`4` 任务未完成。非交互模式不会弹出审批提示，未预先授权的副作用默认拒绝。
 
 直接运行：
 
@@ -330,6 +359,7 @@ python nanocode.py
 | `/plan` | 查看当前计划；`/plan complete` 或 `/plan abandon` 更新状态 |
 | `/compact` | 立即压缩较早对话 |
 | `/save` / `/restore` | 手动保存或恢复会话 |
+| `/trace [failures] [path]` | 回放 trace 或查看失败时间线 |
 
 ## 开发检查
 
@@ -363,9 +393,16 @@ make test
 make eval
 ```
 
-评测覆盖完整 agent turn、文件修改与回滚、测试修复、会话恢复、上下文压缩和 MCP
-恢复路径。默认阈值会检查完成率、失败恢复率、工具轮数和人工介入情况；需要机器可读
-报告时可运行 `python -m evals --json report.json`。
+评测覆盖完整 agent turn、文件修改与回滚、测试修复、会话恢复、上下文压缩、MCP
+恢复、prompt injection、秘密环境变量、混淆 Shell、恶意 MCP 和符号链接逃逸。默认阈值会检查
+完成率、失败恢复率、工具轮数和人工介入情况；需要机器可读报告时可运行
+`python -m evals --json report.json`。
+
+设置真实 API key 后，可选择运行受限工作区中的真实模型冒烟评测：
+
+```bash
+python -m evals.live
+```
 
 构建 wheel 和 sdist，并分别在源码目录外的干净虚拟环境验证安装与 CLI：
 
@@ -398,11 +435,15 @@ make package
 | `mcp_client.py` | MCP stdio / HTTP 客户端 | `StdioTransport`, `HTTPTransport`, `MCPClient` |
 | `mcp_manager.py` | 多 MCP server 管理 | `MCPManager` |
 | `sandbox.py` | 工作区路径、命令和子进程资源策略 | `SandboxPolicy` |
+| `os_isolation.py` | sandbox-exec / bubblewrap / Docker 隔离包装 | `OSIsolationBackend` |
+| `approval.py` | UI 无关的副作用审批策略 | `ApprovalPolicy`, `ApprovalRequest` |
+| `runtime_control.py` | 预算、终止原因和取消传播 | `RuntimeBudget`, `CancellationToken` |
 | `memory.py` | sliding window 上下文压缩 | `maybe_compress()`, 90k token 预算 |
 | `planning.py` | 规划能力（plan-first prompt + 状态追踪） | `prepare_user_turn()`, `after_tool_nudge()`, `PlanState` |
 | `session.py` | 原子会话 checkpoint 和恢复 | `SessionStore`, `SessionState` |
 | `metrics.py` | 完成率、工具轮次、失败恢复和 token 指标 | `Metrics` |
 | `trace_logger.py` | 脱敏 JSONL 执行 trace | `TraceLogger` |
+| `trace_replay.py` | trace 回放和失败时间线 | `TraceReplay` |
 | `snapshots.py` | 变更长快照（undo/diff 基线） | `SnapshotStore`, `SnapshotRecorder` |
 | `retry.py` | 指数退避重试 | `retry_with_backoff()`, 3 次重试 |
 | `patch_utils.py` | Unified diff 应用和生成 | `apply_unified_patch()`, `unified_diff()` |

@@ -2,11 +2,21 @@ from __future__ import annotations
 
 import json
 import os
+import stat
 import tempfile
+import time
 import unittest
 
 from planning import PlanState, PlanStep
-from session import SessionStore
+from session import SessionConflictError, SessionStore
+
+
+class ReverseCodec:
+    def encode(self, payload: str) -> str:
+        return payload[::-1]
+
+    def decode(self, payload: str) -> str:
+        return payload[::-1]
 
 
 class SessionStoreLoadTests(unittest.TestCase):
@@ -109,6 +119,44 @@ class SessionStoreLoadTests(unittest.TestCase):
                 "metadata": metadata,
             },
         )
+
+    def test_session_file_is_private(self):
+        self.store.save([], PlanState())
+
+        mode = stat.S_IMODE(os.stat(self.store.path).st_mode)
+
+        self.assertEqual(mode, 0o600)
+
+    def test_concurrent_writer_does_not_silently_overwrite(self):
+        self.store.save([], PlanState())
+        first = SessionStore(self.store.path)
+        second = SessionStore(self.store.path)
+        self.assertIsNotNone(first.load())
+        self.assertIsNotNone(second.load())
+        first.save([{"role": "user", "content": "first"}], PlanState())
+
+        with self.assertRaises(SessionConflictError):
+            second.save([{"role": "user", "content": "second"}], PlanState())
+
+    def test_expired_session_is_removed(self):
+        store = SessionStore(self.store.path, max_age_seconds=1)
+        store.save([], PlanState())
+        old = time.time() - 10
+        os.utime(store.path, (old, old))
+
+        self.assertIsNone(store.load())
+        self.assertFalse(os.path.exists(store.path))
+
+    def test_injected_codec_protects_plaintext_at_rest(self):
+        store = SessionStore(self.store.path, codec=ReverseCodec())
+        store.save([{"role": "user", "content": "sensitive marker"}], PlanState())
+
+        with open(store.path, encoding="utf-8") as file:
+            persisted = file.read()
+        restored = store.load()
+
+        self.assertNotIn("sensitive marker", persisted)
+        self.assertEqual(restored.messages[0]["content"], "sensitive marker")
 
 
 if __name__ == "__main__":

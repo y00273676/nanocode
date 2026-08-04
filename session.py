@@ -6,12 +6,61 @@ import hashlib
 import json
 import os
 import tempfile
-from collections.abc import Mapping
+import time
+import uuid
+from collections.abc import Iterator, Mapping
+from contextlib import contextmanager
 from dataclasses import dataclass, field
+from typing import Protocol
 
 from errors import ToolError
 from fs_utils import safe_read, safe_write
 from planning import PlanState
+
+
+class SessionCodec(Protocol):
+    """会话落盘编码器；实现可提供认证加密。"""
+
+    def encode(self, payload: str) -> str: ...
+
+    def decode(self, payload: str) -> str: ...
+
+
+class PlaintextSessionCodec:
+    """默认明文编码；依赖私有文件权限保护。"""
+
+    def encode(self, payload: str) -> str:
+        return payload
+
+    def decode(self, payload: str) -> str:
+        return payload
+
+
+class FernetSessionCodec:
+    """使用可选 cryptography 依赖提供认证加密。"""
+
+    def __init__(self, key: str) -> None:
+        try:
+            from cryptography.fernet import (  # pyright: ignore[reportMissingImports]
+                Fernet,
+            )
+        except ImportError as err:
+            raise RuntimeError(
+                "encrypted sessions require 'nanocode[encryption]'"
+            ) from err
+        try:
+            self._fernet = Fernet(key.encode())
+        except (TypeError, ValueError) as err:
+            raise ValueError("NANOCODE_SESSION_ENCRYPTION_KEY is invalid") from err
+
+    def encode(self, payload: str) -> str:
+        return self._fernet.encrypt(payload.encode()).decode()
+
+    def decode(self, payload: str) -> str:
+        try:
+            return self._fernet.decrypt(payload.encode()).decode()
+        except Exception as err:
+            raise ValueError("encrypted session authentication failed") from err
 
 
 @dataclass
@@ -106,30 +155,63 @@ def _normalize_metadata(value: object) -> dict:
 class SessionStore:
     """使用临时文件 + replace 保存会话，避免崩溃留下半个 JSON。"""
 
-    def __init__(self, path: str):
+    def __init__(
+        self,
+        path: str,
+        *,
+        max_age_seconds: float | None = None,
+        codec: SessionCodec | None = None,
+    ):
         self.path = os.path.realpath(os.path.abspath(os.path.expanduser(path)))
+        self.max_age_seconds = max_age_seconds
+        self.owner_id = uuid.uuid4().hex
+        self._revision: str | None = None
+        self.codec = codec or PlaintextSessionCodec()
 
     @classmethod
     def from_env(cls, cwd: str) -> SessionStore:
         configured = os.environ.get("NANOCODE_SESSION_FILE")
+        max_age_days = _positive_float(os.environ.get("NANOCODE_SESSION_MAX_AGE_DAYS"))
+        max_age_seconds = max_age_days * 86400 if max_age_days else None
+        encryption_key = os.environ.get("NANOCODE_SESSION_ENCRYPTION_KEY")
+        codec: SessionCodec = (
+            FernetSessionCodec(encryption_key)
+            if encryption_key
+            else PlaintextSessionCodec()
+        )
         if configured:
-            return cls(configured)
+            return cls(configured, max_age_seconds=max_age_seconds, codec=codec)
         digest = hashlib.sha256(os.path.realpath(cwd).encode()).hexdigest()[:16]
-        return cls(os.path.join("~/.nanocode/sessions", f"{digest}.json"))
+        return cls(
+            os.path.join("~/.nanocode/sessions", f"{digest}.json"),
+            max_age_seconds=max_age_seconds,
+            codec=codec,
+        )
 
     def load(self) -> SessionState | None:
         if not os.path.isfile(self.path):
+            self._revision = None
             return None
+        if self.max_age_seconds is not None:
+            try:
+                if time.time() - os.path.getmtime(self.path) > self.max_age_seconds:
+                    self.clear()
+                    return None
+            except OSError:
+                return None
         try:
-            data = json.loads(safe_read(self.path))
+            raw = safe_read(self.path)
+            data = json.loads(self.codec.decode(raw))
         except (OSError, ToolError, ValueError, TypeError):
             return None
         if not isinstance(data, dict):
             return None
         try:
-            return SessionState.from_dict(data)
+            state = SessionState.from_dict(data)
         except (AttributeError, KeyError, TypeError, ValueError):
             return None
+        self._revision = _payload_revision(raw)
+        return state
 
     def save(
         self,
@@ -138,21 +220,52 @@ class SessionStore:
         *,
         metadata: dict | None = None,
     ) -> None:
-        os.makedirs(os.path.dirname(self.path), exist_ok=True)
+        directory = os.path.dirname(self.path)
+        os.makedirs(directory, mode=0o700, exist_ok=True)
+        try:
+            os.chmod(directory, 0o700)
+        except OSError:
+            pass
+        with _exclusive_file_lock(f"{self.path}.lock"):
+            self._save_locked(messages, plan_state, metadata=metadata)
+
+    def _save_locked(
+        self,
+        messages: list[dict],
+        plan_state: PlanState,
+        *,
+        metadata: dict | None,
+    ) -> None:
+        """持有跨进程锁时完成版本检查和原子替换。"""
+        if os.path.isfile(self.path) and self._revision is not None:
+            current = safe_read(self.path)
+            if _payload_revision(current) != self._revision:
+                raise SessionConflictError(
+                    "session was modified by another nanocode process; restore before saving"
+                )
         payload = SessionState(
             messages=messages,
             plan_state=plan_state,
             metadata=metadata or {},
         ).to_dict()
+        serialized = self.codec.encode(
+            json.dumps(payload, ensure_ascii=False, indent=2)
+        )
         fd, temp_path = tempfile.mkstemp(
             prefix=".nanocode-session-",
             suffix=".tmp",
             dir=os.path.dirname(self.path),
         )
+        os.chmod(temp_path, 0o600)
         os.close(fd)
         try:
-            safe_write(temp_path, json.dumps(payload, ensure_ascii=False, indent=2))
+            safe_write(temp_path, serialized)
             os.replace(temp_path, self.path)
+            try:
+                os.chmod(self.path, 0o600)
+            except OSError:
+                pass
+            self._revision = _payload_revision(serialized)
         finally:
             if os.path.exists(temp_path):
                 os.unlink(temp_path)
@@ -162,3 +275,42 @@ class SessionStore:
             os.unlink(self.path)
         except FileNotFoundError:
             pass
+        self._revision = None
+
+
+class SessionConflictError(RuntimeError):
+    """表示另一个进程已更新同一工作区会话。"""
+
+
+def _payload_revision(payload: str) -> str:
+    """计算会话内容版本，用于发现并发覆盖。"""
+    return hashlib.sha256(payload.encode()).hexdigest()
+
+
+def _positive_float(value: str | None) -> float | None:
+    """解析可选正数配置。"""
+    if not value:
+        return None
+    try:
+        parsed = float(value)
+    except ValueError:
+        return None
+    return parsed if parsed > 0 else None
+
+
+@contextmanager
+def _exclusive_file_lock(path: str) -> Iterator[None]:
+    """使用宿主文件锁串行化同一会话的写入。"""
+    descriptor = os.open(path, os.O_CREAT | os.O_RDWR, 0o600)
+    try:
+        try:
+            import fcntl
+        except ImportError:
+            fcntl = None
+        if fcntl is not None:
+            fcntl.flock(descriptor, fcntl.LOCK_EX)
+        yield
+    finally:
+        if fcntl is not None:
+            fcntl.flock(descriptor, fcntl.LOCK_UN)
+        os.close(descriptor)

@@ -46,6 +46,7 @@ class SideEffectMetadata:
 
     read_args: tuple[str, ...] = ()
     write_args: tuple[str, ...] = ()
+    mutating: bool = False
     external: bool = False
     network: bool = False
     description: str = ""

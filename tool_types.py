@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from approval import ApprovalDecision, ApprovalPolicy, ApprovalRequest, Decision
 from errors import FatalError, RetryableError, ToolError
 from fs_utils import safe_read, safe_readlines, safe_write
 from result_types import (
@@ -29,6 +30,10 @@ from tool_spec import (
 )
 
 __all__ = [
+    "ApprovalDecision",
+    "ApprovalPolicy",
+    "ApprovalRequest",
+    "Decision",
     "BACKEND_BUILTIN",
     "BACKEND_MCP",
     "BACKEND_SKILL",

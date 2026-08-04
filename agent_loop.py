@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
+from typing import cast
 
 from cli_ui import print_tool_result
 from hooks import HookRunner
@@ -14,9 +15,10 @@ from planning import PlanState, after_tool_nudge, prepare_user_turn, update_plan
 from registry import ToolRegistry
 from result_types import ToolResult
 from retry import MAX_RETRIES
+from runtime_control import CancellationToken, RuntimeBudget, RuntimeController
 from snapshots import SnapshotRecorder
 from tool_types import RetryableError
-from trace_logger import TraceLogger
+from trace_logger import TraceLogger, new_correlation_id, payload_summary
 
 
 def run_tool_batch(
@@ -27,25 +29,81 @@ def run_tool_batch(
     store: SnapshotRecorder,
     metrics: Metrics | None = None,
     trace: TraceLogger | None = None,
+    cancellation: CancellationToken | None = None,
+    result_observer: Callable[[list[ToolResult]], object] | None = None,
+    task_id: str | None = None,
+    turn_id: str | None = None,
 ) -> list[dict]:
     """只并行执行连续的安全工具，并按原始顺序返回 tool_result。"""
     if not tool_blocks:
         return []
 
     store.begin_batch()
+    batch_id = new_correlation_id("batch")
 
     def execute(block: dict) -> tuple[str, ToolResult]:
+        if cancellation and cancellation.cancelled:
+            return block["id"], ToolResult.fatal(
+                "cancelled", "Tool execution cancelled"
+            )
         if trace:
-            trace.record("tool_start", tool=block["name"], tool_use_id=block["id"])
-        result = registry.run_result(block["name"], block["input"], hooks=hooks)
-        if trace:
-            trace.record(
-                "tool_end",
+            trace.tool_start(
+                task_id=task_id,
+                turn_id=turn_id,
+                batch_id=batch_id,
                 tool=block["name"],
                 tool_use_id=block["id"],
-                ok=result.ok,
-                error_type=result.error_type,
-                metadata=result.metadata,
+                input_value=block["input"],
+            )
+        on_retry: Callable[[int, float, RetryableError], None] | None = None
+        if trace:
+            trace_logger = trace
+
+            def retry_observer(attempt: int, delay: float, err: RetryableError) -> None:
+                trace_logger.retry(
+                    task_id=task_id,
+                    turn_id=turn_id,
+                    batch_id=batch_id,
+                    tool=block["name"],
+                    tool_use_id=block["id"],
+                    attempt=attempt,
+                    delay_sec=delay,
+                    error=err,
+                )
+
+            on_retry = retry_observer
+
+        approval_context = {
+            key: value
+            for key, value in {
+                "task_id": task_id,
+                "turn_id": turn_id,
+                "tool_use_id": block["id"],
+            }.items()
+            if isinstance(value, str)
+        }
+        audited_run = getattr(registry, "run_result_with_audit", None)
+        if callable(audited_run):
+            result = cast(
+                ToolResult,
+                audited_run(
+                    block["name"],
+                    block["input"],
+                    hooks=hooks,
+                    on_retry=on_retry,
+                    approval_context=approval_context,
+                ),
+            )
+        else:
+            result = registry.run_result(block["name"], block["input"], hooks=hooks)
+        if trace:
+            trace.tool_end(
+                task_id=task_id,
+                turn_id=turn_id,
+                batch_id=batch_id,
+                tool=block["name"],
+                tool_use_id=block["id"],
+                result=result,
             )
         return block["id"], result
 
@@ -54,8 +112,15 @@ def run_tool_batch(
             return []
         if len(blocks) == 1:
             return [execute(blocks[0])]
-        with ThreadPoolExecutor(max_workers=min(len(blocks), 8)) as pool:
+        pool = ThreadPoolExecutor(max_workers=min(len(blocks), 8))
+        try:
             return list(pool.map(execute, blocks))
+        except KeyboardInterrupt:
+            if cancellation:
+                cancellation.cancel()
+            raise
+        finally:
+            pool.shutdown(wait=True)
 
     pairs: list[tuple[str, ToolResult]] = []
     executed_pairs: list[tuple[str, ToolResult]] = []
@@ -78,13 +143,52 @@ def run_tool_batch(
         if any(result.is_failure() for _, result in pairs):
             rollback = getattr(store, "rollback_batch", None)
             rollback_attempted = True
+            failed_tool_ids = [
+                tool_use_id for tool_use_id, result in pairs if result.is_failure()
+            ]
             if rollback:
-                rollback()
+                if trace:
+                    trace.rollback(
+                        "start",
+                        task_id=task_id,
+                        turn_id=turn_id,
+                        batch_id=batch_id,
+                        caused_by_tool_ids=failed_tool_ids,
+                    )
+                try:
+                    rollback()
+                except Exception as err:
+                    if trace:
+                        trace.rollback(
+                            "failed",
+                            task_id=task_id,
+                            turn_id=turn_id,
+                            batch_id=batch_id,
+                            caused_by_tool_ids=failed_tool_ids,
+                            error=err,
+                        )
+                    raise
                 rolled_back = True
                 rollback_succeeded = True
+                if trace:
+                    trace.rollback(
+                        "completed",
+                        task_id=task_id,
+                        turn_id=turn_id,
+                        batch_id=batch_id,
+                        caused_by_tool_ids=failed_tool_ids,
+                    )
             else:
                 store.discard_batch()
                 rolled_back = False
+                if trace:
+                    trace.rollback(
+                        "discarded",
+                        task_id=task_id,
+                        turn_id=turn_id,
+                        batch_id=batch_id,
+                        caused_by_tool_ids=failed_tool_ids,
+                    )
             if rolled_back:
                 block_names = {block["id"]: block["name"] for block in tool_blocks}
                 rolled_back_pairs: list[tuple[str, ToolResult]] = []
@@ -101,7 +205,9 @@ def run_tool_batch(
                 pairs = rolled_back_pairs
         else:
             store.commit_batch()
-    except Exception:
+    except BaseException:
+        if cancellation:
+            cancellation.cancel()
         if not rollback_attempted:
             rollback = getattr(store, "rollback_batch", None)
             rollback_attempted = True
@@ -133,6 +239,8 @@ def run_tool_batch(
             [result for _, result in executed_pairs],
             rollback_succeeded=rollback_succeeded,
         )
+    if result_observer:
+        result_observer([result for _, result in executed_pairs])
     return tool_results
 
 
@@ -151,10 +259,27 @@ def run_agent_turn(
     metrics: Metrics | None = None,
     trace: TraceLogger | None = None,
     checkpoint: Callable[[], None] | None = None,
+    runtime: RuntimeController | None = None,
+    cancellation: CancellationToken | None = None,
+    task_id: str | None = None,
 ) -> bool:
     """执行一轮 agent 内层循环，直到模型不再请求工具。"""
     render = render_markdown or (lambda text: text)
+    runtime = runtime or RuntimeBudget().controller()
+    cancellation = cancellation or CancellationToken()
+
+    def stop(termination) -> bool:
+        if trace:
+            trace.record("runtime_terminated", **termination.to_dict())
+        if checkpoint:
+            checkpoint()
+        return False
+
     while True:
+        turn_id = trace.turn_start(task_id) if trace and task_id else None
+        termination = runtime.check_before_model(cancellation)
+        if termination:
+            return stop(termination)
         tools_schema[:] = registry.schema()
         reserved_tokens = (
             estimate_tokens(
@@ -173,11 +298,32 @@ def run_agent_turn(
             if trace:
                 trace.record(
                     "model_request",
+                    task_id=task_id,
+                    turn_id=turn_id,
                     message_count=len(messages),
                     tool_count=len(tools_schema),
                 )
             if model_provider:
                 from theme import CYAN, RESET
+
+                set_retry_observer = getattr(model_provider, "set_retry_observer", None)
+                if callable(set_retry_observer):
+                    set_retry_observer(
+                        (
+                            lambda attempt, delay, err: (
+                                trace.retry(
+                                    task_id=task_id,
+                                    turn_id=turn_id,
+                                    tool="model",
+                                    attempt=attempt,
+                                    delay_sec=delay,
+                                    error=err,
+                                )
+                                if trace
+                                else None
+                            )
+                        )
+                    )
 
                 def on_text(text: str) -> None:
                     nonlocal streamed
@@ -198,11 +344,24 @@ def run_agent_turn(
                 if call_api is None:
                     raise RuntimeError("no model provider configured")
                 response = call_api(messages, system_prompt, tools_schema)
+        except KeyboardInterrupt:
+            cancellation.cancel()
+            termination = runtime.check_before_model(cancellation)
+            assert termination is not None
+            return stop(termination)
         except RetryableError as err:
             if metrics:
                 metrics.api_failures += 1
             if trace:
-                trace.record("model_error", error=str(err), retryable=True)
+                trace.record(
+                    "model_error",
+                    task_id=task_id,
+                    turn_id=turn_id,
+                    error_summary=payload_summary(str(err)),
+                    retryable=True,
+                )
+                if task_id and turn_id:
+                    trace.turn_end(task_id, turn_id, completed=False)
             from theme import RED, RESET
 
             print(f"{RED}⏺ API failed after {MAX_RETRIES} retries: {err}{RESET}")
@@ -214,12 +373,15 @@ def run_agent_turn(
         if trace:
             trace.record(
                 "model_response",
+                task_id=task_id,
+                turn_id=turn_id,
                 stop_reason=response.get("stop_reason"),
                 usage=response.get("usage") or {},
                 content_blocks=len(content_blocks),
             )
         if metrics:
             metrics.record_usage(response.get("usage"))
+        runtime.record_usage(response.get("usage"))
         content_blocks = [
             block
             for block in content_blocks
@@ -247,19 +409,38 @@ def run_agent_turn(
         elif content_blocks:
             print()
 
-        tool_results = run_tool_batch(
-            registry,
-            tool_blocks,
-            hooks=hook_runner,
-            store=store,
-            metrics=metrics,
-            trace=trace,
-        )
+        if tool_blocks:
+            termination = runtime.check_before_model(cancellation)
+            if termination:
+                return stop(termination)
+            termination = runtime.check_before_tools(tool_blocks)
+            if termination:
+                return stop(termination)
+        try:
+            tool_results = run_tool_batch(
+                registry,
+                tool_blocks,
+                hooks=hook_runner,
+                store=store,
+                metrics=metrics,
+                trace=trace,
+                cancellation=cancellation,
+                result_observer=runtime.record_tool_results if tool_blocks else None,
+                task_id=task_id,
+                turn_id=turn_id,
+            )
+        except KeyboardInterrupt:
+            cancellation.cancel()
+            termination = runtime.check_before_model(cancellation)
+            assert termination is not None
+            return stop(termination)
 
         messages.append({"role": "assistant", "content": content_blocks})
         if plan_state is not None:
             update_plan_state(plan_state, messages)
         if not tool_results:
+            if trace and task_id and turn_id:
+                trace.turn_end(task_id, turn_id, completed=True)
             return True
         messages.append({"role": "user", "content": tool_results})
         nudge = after_tool_nudge(tool_results, messages, plan_state=plan_state)
@@ -267,6 +448,11 @@ def run_agent_turn(
             messages.append({"role": "user", "content": nudge})
         if checkpoint:
             checkpoint()
+        if trace and task_id and turn_id:
+            trace.turn_end(task_id, turn_id, completed=True)
+        termination = runtime.check_before_model(cancellation)
+        if termination:
+            return stop(termination)
 
 
 def prepare_and_append_user_message(

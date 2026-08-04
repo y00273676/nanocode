@@ -8,10 +8,12 @@ import re
 import signal
 import subprocess
 import tempfile
+import time
 
 from fs_utils import safe_read, safe_readlines, safe_write
 from patch_utils import apply_unified_patch, unified_diff
 from result_types import ToolResult
+from runtime_control import CancellationToken
 from sandbox import SandboxPolicy, SandboxViolation
 from snapshots import _BASELINE_MISSING, SnapshotRecorder
 from theme import DIM, RESET
@@ -24,6 +26,7 @@ MAX_BASH_OUTPUT_CHARS = 100_000
 def make_builtin_tools(
     store: SnapshotRecorder,
     sandbox: SandboxPolicy | None = None,
+    cancellation: CancellationToken | None = None,
 ) -> list[Tool]:
     """根据注入的快照 store 构建内置工具列表。"""
 
@@ -110,6 +113,7 @@ def make_builtin_tools(
             sandbox.check_command(command)
         store.record_bash(command)
         timed_out = False
+        cancelled = False
         timeout = sandbox.command_timeout if sandbox else BASH_TIMEOUT_SECONDS
         max_output_chars = (
             sandbox.max_output_chars if sandbox else MAX_BASH_OUTPUT_CHARS
@@ -121,26 +125,61 @@ def make_builtin_tools(
                 "stderr": subprocess.STDOUT,
                 "text": True,
             }
-            if sandbox:
+            if sandbox is not None:
                 popen_kwargs.update(sandbox.child_process_kwargs())
+                wrapped_command = sandbox.wrap_os_command(
+                    ["/bin/sh", "-lc", command],
+                    cwd=popen_kwargs.get("cwd", sandbox.workspace_root),
+                    env=popen_kwargs.get("env", dict(os.environ)),
+                )
+                if wrapped_command:
+                    command = wrapped_command
+                    popen_kwargs["shell"] = False
+                    popen_kwargs.setdefault("cwd", sandbox.workspace_root)
+                else:
+                    popen_kwargs.setdefault("start_new_session", True)
             else:
                 popen_kwargs["start_new_session"] = True
             proc = subprocess.Popen(
                 command,
                 **popen_kwargs,
             )
+            if cancellation:
+                cancellation.register_process(proc)
             try:
-                proc.wait(timeout=timeout)
-            except subprocess.TimeoutExpired:
-                timed_out = True
-                if os.name == "posix":
+                deadline = time.monotonic() + timeout
+                while proc.poll() is None:
+                    if cancellation and cancellation.cancelled:
+                        cancelled = True
+                        cancellation.cancel()
+                        break
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
+                        timed_out = True
+                        break
                     try:
-                        os.killpg(proc.pid, signal.SIGKILL)
-                    except ProcessLookupError:
-                        pass
-                else:
-                    proc.kill()
-                proc.wait()
+                        proc.wait(timeout=min(remaining, 0.1))
+                    except subprocess.TimeoutExpired:
+                        continue
+                if proc.poll() is None:
+                    if os.name == "posix":
+                        try:
+                            os.killpg(proc.pid, signal.SIGKILL)
+                        except ProcessLookupError:
+                            pass
+                    else:
+                        proc.kill()
+                    proc.wait()
+            except KeyboardInterrupt:
+                if cancellation:
+                    cancellation.cancel()
+                raise
+            finally:
+                if cancellation:
+                    cancellation.unregister_process(proc)
+
+            if cancellation and cancellation.cancelled:
+                cancelled = True
 
             output_file.seek(0)
             output = output_file.read(max_output_chars + 1)
@@ -151,7 +190,9 @@ def make_builtin_tools(
             print(f"  {DIM}│ {line}{RESET}", flush=True)
         if truncated:
             output += f"\n(output truncated after {max_output_chars} characters)"
-        if timed_out:
+        if cancelled:
+            output += "\n(cancelled)"
+        elif timed_out:
             output += f"\n(timed out after {timeout}s)"
         elif proc.returncode:
             output += f"\n(exit code {proc.returncode})"
@@ -159,9 +200,19 @@ def make_builtin_tools(
         metadata = {
             "exit_code": proc.returncode,
             "timed_out": timed_out,
+            "cancelled": cancelled,
             "truncated": truncated,
             "output_chars": len(output),
         }
+        if sandbox:
+            metadata["os_isolation"] = sandbox.os_isolation_status
+        if cancelled:
+            return ToolResult.fatal(
+                "cancelled",
+                output,
+                suggestion="Start a new task when ready.",
+                metadata=metadata,
+            )
         if timed_out:
             return ToolResult.fatal(
                 "command_timeout",
@@ -325,7 +376,7 @@ def make_builtin_tools(
             category="file",
             backend_key=BACKEND_BUILTIN,
             side_effects=SideEffectMetadata(
-                write_args=(), description="Restores recorded files"
+                mutating=True, description="Restores recorded files"
             ),
         ),
         Tool(

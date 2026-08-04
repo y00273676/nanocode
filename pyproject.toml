@@ -38,18 +38,19 @@ dev = [
   "pyright>=1.1.411,<1.2",
   "ruff>=0.16,<0.17",
 ]
+encryption = ["cryptography>=43,<47"]
 
 [project.scripts]
 nanocode = "nanocode:main"
 
 [tool.setuptools]
 py-modules = [
-  "agent_loop", "api_client", "cli_ui", "commands", "errors", "fs_utils",
+  "agent_loop", "api_client", "approval", "cli_ui", "commands", "errors", "fs_utils",
   "hooks", "memory", "metrics", "mcp_client", "mcp_manager", "model_provider",
-  "nanocode", "nanocode_version", "patch_utils", "planning", "registry",
-  "result_types", "retry", "sandbox", "session", "skills", "snapshots",
+  "nanocode", "nanocode_version", "os_isolation", "patch_utils", "planning", "registry",
+  "result_types", "retry", "runtime_control", "sandbox", "session", "skills", "snapshots",
   "theme", "tool_backends", "tool_spec", "tool_types", "tools_builtin",
-  "trace_logger",
+  "trace_logger", "trace_replay",
 ]
 
 [tool.setuptools.dynamic]

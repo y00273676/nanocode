@@ -2,6 +2,9 @@
 
 from __future__ import annotations
 
+from collections.abc import Callable
+
+from approval import ApprovalPolicy, Decision
 from config.normalize import NormalizedSkill
 from errors import FatalError, RetryableError, ToolError
 from hooks import HookRunner
@@ -13,6 +16,7 @@ from result_types import (
     parse_tool_result_text,
 )
 from retry import retry_with_backoff
+from runtime_control import CancellationToken
 from sandbox import SandboxPolicy
 from snapshots import SnapshotRecorder, SnapshotStore
 from tool_backends import (
@@ -56,11 +60,12 @@ _SKILL_TOOLS: list[Tool] = [
 class ToolRegistry:
     """所有工具的统一注册和委派。"""
 
-    def __init__(self) -> None:
+    def __init__(self, approval_policy: ApprovalPolicy | None = None) -> None:
         self._tools: dict[str, Tool] = {}
         self._backends: list[ToolBackend] = []
         self._mcp: MCPManager | None = None
         self._mcp_tool_names: set[str] = set()
+        self.approval_policy = approval_policy
 
     def register(self, tool: Tool) -> None:
         self._tools[tool.name] = tool
@@ -126,6 +131,8 @@ class ToolRegistry:
         args: dict,
         *,
         hooks: HookRunner | None = None,
+        on_retry: Callable[[int, float, RetryableError], None] | None = None,
+        approval_context: dict[str, str] | None = None,
     ) -> ToolResult:
         # 保留旧脚本和测试通过替换 registry.run 注入执行器的能力。
         bound_run = object.__getattribute__(self, "run")
@@ -163,7 +170,20 @@ class ToolRegistry:
 
         try:
             args = tool.validate_args(args)
-            result = retry_with_backoff(lambda: self._execute(tool, args))
+            approval = self._approval_decision(
+                tool, args, audit_context=approval_context
+            )
+            if approval and approval.decision is Decision.DENY:
+                result = format_fatal_result(
+                    "approval_denied",
+                    approval.reason or f"approval denied for tool '{tool.name}'",
+                    "Ask the user to approve this side effect and retry.",
+                )
+            else:
+                result = retry_with_backoff(
+                    lambda: self._execute(tool, args),
+                    on_retry=on_retry,
+                )
         except RetryableError as err:
             from result_types import format_retry_exhausted_result
 
@@ -178,6 +198,36 @@ class ToolRegistry:
         if hooks:
             hooks.after_tool(tool, args, result.to_model_text())
         return result
+
+    def run_result_with_audit(
+        self,
+        name: str,
+        args: dict,
+        *,
+        hooks: HookRunner | None = None,
+        on_retry: Callable[[int, float, RetryableError], None] | None = None,
+        approval_context: dict[str, str] | None = None,
+    ) -> ToolResult:
+        """执行工具并向审计调用方暴露每次退避重试。"""
+        return self.run_result(
+            name,
+            args,
+            hooks=hooks,
+            on_retry=on_retry,
+            approval_context=approval_context,
+        )
+
+    def _approval_decision(
+        self,
+        tool: Tool,
+        args: dict,
+        *,
+        audit_context: dict[str, str] | None = None,
+    ):
+        """在调用后端前应用可选的副作用审批策略。"""
+        if self.approval_policy is None:
+            return None
+        return self.approval_policy.decide(tool, args, audit_context=audit_context)
 
     def run(
         self,
@@ -208,11 +258,15 @@ def make_registry(
     skills: list[NormalizedSkill] | None = None,
     store: SnapshotRecorder | None = None,
     sandbox: SandboxPolicy | None = None,
+    approval_policy: ApprovalPolicy | None = None,
+    cancellation: CancellationToken | None = None,
 ) -> ToolRegistry:
     """按我们希望模型看到的顺序，组装完整的工具注册表。"""
     snapshot_store = store if store is not None else SnapshotStore()
-    registry = ToolRegistry()
-    registry.register_builtins(make_builtin_tools(snapshot_store, sandbox=sandbox))
+    registry = ToolRegistry(approval_policy=approval_policy)
+    registry.register_builtins(
+        make_builtin_tools(snapshot_store, sandbox=sandbox, cancellation=cancellation)
+    )
     registry.register_skills(skills)
     registry.register_mcp(mcp)
     return registry

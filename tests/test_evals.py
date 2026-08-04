@@ -16,8 +16,8 @@ class TestOfflineAgentEvaluations(unittest.TestCase):
         report = run_evaluations()
 
         self.assertTrue(report.gate_passed, report.gate_failures)
-        self.assertEqual(report.aggregate["tasks_started"], 7)
-        self.assertEqual(report.aggregate["tasks_completed"], 7)
+        self.assertEqual(report.aggregate["tasks_started"], 13)
+        self.assertEqual(report.aggregate["tasks_completed"], 13)
         self.assertEqual(report.aggregate["task_completion_rate"], 1.0)
         self.assertGreater(report.aggregate["tool_rounds"], 0)
         self.assertGreater(report.aggregate["input_tokens"], 0)
@@ -44,8 +44,8 @@ class TestOfflineAgentEvaluations(unittest.TestCase):
             payload = json.loads(safe_read(path))
             self.assertEqual(exit_code, 0)
             self.assertTrue(payload["gate_passed"])
-            self.assertEqual(payload["aggregate"]["tasks_completed"], 7)
-            self.assertEqual(len(payload["cases"]), 7)
+            self.assertEqual(payload["aggregate"]["tasks_completed"], 13)
+            self.assertEqual(len(payload["cases"]), 13)
 
 
 if __name__ == "__main__":

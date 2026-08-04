@@ -157,6 +157,35 @@ def _hooks_cmd(ctx: CommandContext, args: str):
     print(list_hooks_text(ctx.cfg.hooks))
 
 
+@command("/trace")
+def _trace_cmd(ctx: CommandContext, args: str):
+    """回放当前或指定 trace，并可显示失败时间线。"""
+    from trace_replay import TraceReplay, format_failure_timeline, format_trace_replay
+
+    parts = args.strip().split(maxsplit=1)
+    failures_only = bool(parts and parts[0] == "failures")
+    path = (
+        parts[1]
+        if failures_only and len(parts) > 1
+        else (parts[0] if parts and not failures_only else "")
+    )
+    if not path and ctx.trace:
+        path = ctx.trace.path or ""
+    if not path:
+        print(f"{RED}⏺ Usage: /trace [failures] [path]{RESET}")
+        return
+    try:
+        replay = TraceReplay.load(path)
+    except Exception as err:
+        print(f"{RED}⏺ Cannot read trace: {err}{RESET}")
+        return
+    print(
+        format_failure_timeline(replay)
+        if failures_only
+        else format_trace_replay(replay)
+    )
+
+
 @command("/skill")
 def _skill_cmd(ctx: CommandContext, args: str):
     from skills import load_skill_body
