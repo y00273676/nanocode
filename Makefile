@@ -4,7 +4,7 @@ DEV_STAMP := $(VENV)/.nanocode-dev-installed
 RUFF := $(VENV)/bin/ruff
 PYRIGHT := $(VENV)/bin/pyright
 
-.PHONY: install-dev fix lint test
+.PHONY: install-dev fix lint test eval package
 
 $(DEV_STAMP): pyproject.toml
 	$(PYTHON) -m venv --clear --upgrade-deps $(VENV)
@@ -26,3 +26,10 @@ lint: $(DEV_STAMP)
 
 test:
 	$(PYTHON) -m unittest discover tests
+
+eval: $(DEV_STAMP)
+	$(VENV)/bin/python -m evals
+
+package: $(DEV_STAMP)
+	$(VENV)/bin/python -m build
+	$(VENV)/bin/python scripts/check_distribution.py dist/*.whl dist/*.tar.gz

@@ -8,6 +8,7 @@ Supports Skills / Hooks / MCP configs from Cursor, Claude Code, and Codex.
 from __future__ import annotations
 
 import os
+import sys
 
 from agent_loop import prepare_and_append_user_message, run_agent_turn
 from cli_ui import print_status, render_markdown, separator
@@ -17,6 +18,7 @@ from hooks import HookRunner
 from mcp_manager import MCPManager
 from metrics import Metrics
 from model_provider import make_default_provider
+from nanocode_version import __version__
 from registry import make_registry
 from sandbox import SandboxPolicy
 from session import SessionStore
@@ -25,11 +27,13 @@ from snapshots import SnapshotStore
 from theme import BLUE, BOLD, RED, RESET
 from trace_logger import TraceLogger
 
-__version__ = "0.2.0"
-
 
 def main():
     """运行交互式 agent 循环。"""
+    if sys.argv[1:] == ["--version"]:
+        print(__version__)
+        return
+
     cwd = os.getcwd()
     sandbox = SandboxPolicy.from_env(cwd)
     provider = make_default_provider()

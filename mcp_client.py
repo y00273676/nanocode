@@ -15,17 +15,18 @@ import threading
 import time
 import urllib.error
 import urllib.request
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from typing import Protocol
 
 from config.normalize import NormalizedMCPServer
 from errors import FatalError
+from nanocode_version import __version__ as NANOCODE_VERSION
 from result_types import ToolResult
 from sandbox import SandboxPolicy
 
 MCP_PROTOCOL_VERSION = os.environ.get("MCP_PROTOCOL_VERSION", "2025-06-18")
-NANOCODE_VERSION = "0.2.0"
 _MCP_FALLBACK_JSON_MAX_CHARS = 4096
+_MCP_TEXT_MAX_CHARS = 4096
 _ANTHROPIC_IMAGE_MIME_TYPES = frozenset(
     {"image/jpeg", "image/png", "image/gif", "image/webp"}
 )
@@ -69,6 +70,14 @@ def _bounded_mcp_block_json(block: object) -> str:
         prefix_length //= 2
 
 
+def _bounded_mcp_text(text: str) -> str:
+    """限制服务端文本，避免单个 MCP 响应挤占整个对话上下文。"""
+    if len(text) <= _MCP_TEXT_MAX_CHARS:
+        return text
+    suffix = f"\n(truncated after {_MCP_TEXT_MAX_CHARS} of {len(text)} characters)"
+    return text[: _MCP_TEXT_MAX_CHARS - len(suffix)] + suffix
+
+
 def _mcp_content_to_message_blocks(content: object) -> list[dict] | None:
     """把 MCP 内容块转换为 Anthropic Messages API 可接受的块。"""
     if not isinstance(content, list):
@@ -79,7 +88,7 @@ def _mcp_content_to_message_blocks(content: object) -> list[dict] | None:
         if isinstance(block, dict) and block.get("type") == "text":
             text = block.get("text")
             if isinstance(text, str):
-                converted.append({"type": "text", "text": text})
+                converted.append({"type": "text", "text": _bounded_mcp_text(text)})
                 continue
 
         if isinstance(block, dict) and block.get("type") == "image":
@@ -110,18 +119,14 @@ def _mcp_content_to_message_blocks(content: object) -> list[dict] | None:
                 resource_text = {
                     "type": "resource",
                     "uri": resource.get("uri", ""),
-                    "text": resource["text"],
+                    "text": _bounded_mcp_text(resource["text"]),
                 }
                 if resource.get("mimeType") is not None:
                     resource_text["mimeType"] = resource["mimeType"]
                 converted.append(
                     {
                         "type": "text",
-                        "text": json.dumps(
-                            resource_text,
-                            ensure_ascii=False,
-                            separators=(",", ":"),
-                        ),
+                        "text": _bounded_mcp_block_json(resource_text),
                     }
                 )
                 continue
@@ -611,14 +616,30 @@ class MCPClient:
         result = self._transport.request(
             "tools/call", {"name": tool_name, "arguments": arguments}
         )
+        if not isinstance(result, Mapping):
+            return ToolResult.fatal(
+                "mcp_protocol_error",
+                "MCP tools/call returned a non-object result",
+            )
         content = result.get("content", [])
+        if not isinstance(content, list):
+            return ToolResult.fatal(
+                "mcp_protocol_error",
+                "MCP tools/call returned non-list content",
+            )
         texts = [
-            block.get("text", "") for block in content if block.get("type") == "text"
+            _bounded_mcp_text(block["text"])
+            for block in content
+            if isinstance(block, Mapping)
+            and block.get("type") == "text"
+            and isinstance(block.get("text"), str)
         ]
         message_blocks = _mcp_content_to_message_blocks(content)
         if result.get("isError"):
             message = (
-                "\n".join(texts) if texts else json.dumps(result, ensure_ascii=False)
+                _bounded_mcp_text("\n".join(texts))
+                if texts
+                else _bounded_mcp_block_json(result)
             )
             return ToolResult.fatal(
                 "mcp_tool_error",
@@ -626,7 +647,9 @@ class MCPClient:
                 content_blocks=message_blocks,
             )
         return ToolResult.success(
-            "\n".join(texts) if texts else json.dumps(result, ensure_ascii=False),
+            _bounded_mcp_text("\n".join(texts))
+            if texts
+            else _bounded_mcp_block_json(result),
             content_blocks=message_blocks,
         )
 

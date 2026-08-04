@@ -1,18 +1,40 @@
 [build-system]
-requires = ["setuptools>=68"]
+requires = ["setuptools>=77"]
 build-backend = "setuptools.build_meta"
 
 [project]
 name = "nanocode"
-version = "0.2.0"
+dynamic = ["version"]
 description = "A minimal local terminal coding agent"
 readme = "README.md"
 requires-python = ">=3.10"
 authors = [{name = "nanocode contributors"}]
+maintainers = [{name = "nanocode contributors"}]
+license = "MIT"
+license-files = ["LICENSE"]
+keywords = ["agent", "cli", "coding-agent", "mcp", "terminal"]
+classifiers = [
+  "Development Status :: 3 - Alpha",
+  "Intended Audience :: Developers",
+  "Operating System :: OS Independent",
+  "Programming Language :: Python :: 3",
+  "Programming Language :: Python :: 3 :: Only",
+  "Programming Language :: Python :: 3.10",
+  "Programming Language :: Python :: 3.11",
+  "Programming Language :: Python :: 3.12",
+  "Programming Language :: Python :: 3.13",
+  "Topic :: Software Development",
+]
 dependencies = []
+
+[project.urls]
+Homepage = "https://github.com/y00273676/zcode"
+Repository = "https://github.com/y00273676/zcode"
+Issues = "https://github.com/y00273676/zcode/issues"
 
 [project.optional-dependencies]
 dev = [
+  "build>=1.2,<2",
   "pyright>=1.1.411,<1.2",
   "ruff>=0.16,<0.17",
 ]
@@ -24,13 +46,17 @@ nanocode = "nanocode:main"
 py-modules = [
   "agent_loop", "api_client", "cli_ui", "commands", "errors", "fs_utils",
   "hooks", "memory", "metrics", "mcp_client", "mcp_manager", "model_provider",
-  "nanocode", "patch_utils", "planning", "registry", "result_types", "retry",
-  "sandbox", "session", "skills", "snapshots", "theme", "tool_backends",
-  "tool_spec", "tool_types", "tools_builtin", "trace_logger",
+  "nanocode", "nanocode_version", "patch_utils", "planning", "registry",
+  "result_types", "retry", "sandbox", "session", "skills", "snapshots",
+  "theme", "tool_backends", "tool_spec", "tool_types", "tools_builtin",
+  "trace_logger",
 ]
 
+[tool.setuptools.dynamic]
+version = {attr = "nanocode_version.__version__"}
+
 [tool.setuptools.packages.find]
-include = ["config*"]
+include = ["config*", "evals*"]
 
 [tool.ruff]
 target-version = "py310"

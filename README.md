@@ -287,6 +287,12 @@ python3 -m pip install .
 nanocode
 ```
 
+安装后可用以下命令确认发行版本：
+
+```bash
+nanocode --version
+```
+
 直接运行：
 
 ```bash
@@ -351,6 +357,22 @@ make lint
 make test
 ```
 
+运行不需要 API key 的确定性端到端评测：
+
+```bash
+make eval
+```
+
+评测覆盖完整 agent turn、文件修改与回滚、测试修复、会话恢复、上下文压缩和 MCP
+恢复路径。默认阈值会检查完成率、失败恢复率、工具轮数和人工介入情况；需要机器可读
+报告时可运行 `python -m evals --json report.json`。
+
+构建 wheel 和 sdist，并分别在源码目录外的干净虚拟环境验证安装与 CLI：
+
+```bash
+make package
+```
+
 测试放在 `tests/`，用 `unittest`。关键测试：`test_core.py`（memory/planning/retry/hooks/commands）、`test_files.py`（patch/snapshots）、`test_tool_batch.py`（并行执行顺序与回滚）。
 
 ## 代码结构
@@ -407,4 +429,4 @@ make test
 
 ## License
 
-MIT
+本项目采用 [MIT License](LICENSE)。发布记录见 [CHANGELOG.md](CHANGELOG.md)。

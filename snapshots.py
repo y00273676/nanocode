@@ -59,7 +59,13 @@ class SnapshotStore:
         with self._lock:
             files = dict(self._pending_files or {})
             self._pending_files = None
-        self._restore_files(files)
+        try:
+            self._restore_files(files)
+        except Exception:
+            # 回滚本身失败时保留快照，调用方修复底层问题后可以重试。
+            with self._lock:
+                self._pending_files = files
+            raise
 
     def commit_batch(self) -> None:
         with self._lock:

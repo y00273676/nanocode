@@ -209,6 +209,8 @@ def run_agent_turn(
             return False
 
         content_blocks = response.get("content", [])
+        if not isinstance(content_blocks, list):
+            raise RuntimeError("model response content must be a list")
         if trace:
             trace.record(
                 "model_response",
@@ -218,7 +220,23 @@ def run_agent_turn(
             )
         if metrics:
             metrics.record_usage(response.get("usage"))
-        tool_blocks = [b for b in content_blocks if b["type"] == "tool_use"]
+        content_blocks = [
+            block
+            for block in content_blocks
+            if (
+                isinstance(block, dict)
+                and block.get("type") == "text"
+                and isinstance(block.get("text"), str)
+            )
+            or (
+                isinstance(block, dict)
+                and block.get("type") == "tool_use"
+                and isinstance(block.get("id"), str)
+                and isinstance(block.get("name"), str)
+                and isinstance(block.get("input"), dict)
+            )
+        ]
+        tool_blocks = [block for block in content_blocks if block["type"] == "tool_use"]
 
         from theme import CYAN, RESET
 

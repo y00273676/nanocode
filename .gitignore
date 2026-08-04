@@ -4,5 +4,6 @@ __pycache__/
 .ruff_cache/
 .venv/
 build/
+dist/
 *.egg-info/
 .nanocode/

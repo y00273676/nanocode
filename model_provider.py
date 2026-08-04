@@ -6,7 +6,7 @@ import json
 import os
 import urllib.error
 import urllib.request
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from typing import Protocol
 
@@ -154,6 +154,8 @@ class MessagesAPIProvider:
                 payload = json.loads(data)
             except json.JSONDecodeError:
                 continue
+            if not isinstance(payload, Mapping):
+                continue
 
             event_type = payload.get("type")
             if event_name == "error" or event_type == "error":
@@ -161,45 +163,72 @@ class MessagesAPIProvider:
             elif "error" in payload:
                 self._raise_stream_error(payload["error"])
 
-            if payload.get("usage"):
+            if isinstance(payload.get("usage"), Mapping):
                 usage.update(payload["usage"])
             if event_type == "message_start":
-                usage.update((payload.get("message") or {}).get("usage") or {})
+                message = payload.get("message")
+                if isinstance(message, Mapping) and isinstance(
+                    message.get("usage"), Mapping
+                ):
+                    usage.update(message["usage"])
             elif event_type == "message_delta":
-                stop_reason = (payload.get("delta") or {}).get("stop_reason")
-                usage.update(payload.get("usage") or {})
+                delta = payload.get("delta")
+                if isinstance(delta, Mapping):
+                    stop_reason = delta.get("stop_reason")
+                if isinstance(payload.get("usage"), Mapping):
+                    usage.update(payload["usage"])
             elif event_type == "content_block_start":
-                index = int(payload.get("index", len(blocks)))
-                block = dict(payload.get("content_block") or {})
+                try:
+                    index = int(payload.get("index", len(blocks)))
+                except (TypeError, ValueError):
+                    continue
+                content_block = payload.get("content_block")
+                if not isinstance(content_block, Mapping):
+                    continue
+                block = dict(content_block)
                 blocks[index] = block
                 if block.get("type") == "tool_use":
                     input_buffers[index] = ""
             elif event_type == "content_block_delta":
-                index = int(payload.get("index", 0))
-                delta = payload.get("delta") or {}
+                try:
+                    index = int(payload.get("index", 0))
+                except (TypeError, ValueError):
+                    continue
+                delta = payload.get("delta")
+                if not isinstance(delta, Mapping):
+                    continue
                 if delta.get("type") == "text_delta":
                     text = delta.get("text", "")
-                    blocks.setdefault(index, {"type": "text", "text": ""})["text"] = (
-                        blocks.setdefault(index, {"type": "text", "text": ""}).get(
-                            "text", ""
-                        )
-                        + text
-                    )
+                    if not isinstance(text, str):
+                        continue
+                    block = blocks.setdefault(index, {"type": "text", "text": ""})
+                    current_text = block.get("text", "")
+                    if not isinstance(current_text, str):
+                        current_text = ""
+                    block["text"] = current_text + text
                     if text:
                         on_text(text)
                 elif delta.get("type") == "input_json_delta":
-                    input_buffers[index] = input_buffers.get(index, "") + delta.get(
-                        "partial_json", ""
-                    )
+                    partial_json = delta.get("partial_json", "")
+                    if isinstance(partial_json, str):
+                        input_buffers[index] = (
+                            input_buffers.get(index, "") + partial_json
+                        )
             elif event_type == "content_block_stop":
-                index = int(payload.get("index", 0))
+                try:
+                    index = int(payload.get("index", 0))
+                except (TypeError, ValueError):
+                    continue
                 if index in input_buffers:
                     raw = input_buffers[index]
                     try:
-                        blocks[index]["input"] = json.loads(raw) if raw else {}
+                        parsed_input = json.loads(raw) if raw else {}
+                        blocks[index]["input"] = (
+                            parsed_input if isinstance(parsed_input, dict) else {}
+                        )
                     except json.JSONDecodeError:
                         blocks[index]["input"] = {}
-            elif payload.get("choices"):
+            elif isinstance(payload.get("choices"), list) and payload["choices"]:
                 self._consume_openrouter_delta(
                     payload,
                     blocks,
@@ -208,10 +237,11 @@ class MessagesAPIProvider:
                     openrouter_tool_blocks,
                 )
                 choice = payload["choices"][0]
-                stop_reason = choice.get("finish_reason") or stop_reason
+                if isinstance(choice, Mapping):
+                    stop_reason = choice.get("finish_reason") or stop_reason
 
         return {
-            "content": [blocks[index] for index in sorted(blocks)],
+            "content": _valid_stream_blocks(blocks),
             "usage": usage,
             "stop_reason": stop_reason,
             "model": self.model,
@@ -264,15 +294,24 @@ class MessagesAPIProvider:
 
     def _consume_openrouter_delta(
         self,
-        payload: dict,
+        payload: Mapping,
         blocks: dict[int, dict],
         on_text: TextCallback,
         input_buffers: dict[int, str],
         openrouter_tool_blocks: dict[int, int],
     ) -> None:
-        delta = (payload.get("choices") or [{}])[0].get("delta") or {}
+        choices = payload.get("choices")
+        if (
+            not isinstance(choices, list)
+            or not choices
+            or not isinstance(choices[0], Mapping)
+        ):
+            return
+        delta = choices[0].get("delta")
+        if not isinstance(delta, Mapping):
+            return
         text = delta.get("content") or ""
-        if text:
+        if isinstance(text, str) and text:
             index = next(
                 (idx for idx, block in blocks.items() if block.get("type") == "text"),
                 None,
@@ -282,24 +321,36 @@ class MessagesAPIProvider:
                 blocks[index] = {"type": "text", "text": ""}
             blocks[index]["text"] += text
             on_text(text)
-        for tool_call in delta.get("tool_calls") or []:
+        tool_calls = delta.get("tool_calls")
+        if not isinstance(tool_calls, list):
+            return
+        for tool_call in tool_calls:
+            if not isinstance(tool_call, Mapping):
+                continue
             raw_index = tool_call.get("index")
-            tool_index = (
-                int(raw_index) if raw_index is not None else len(openrouter_tool_blocks)
-            )
+            try:
+                tool_index = (
+                    int(raw_index)
+                    if raw_index is not None
+                    else len(openrouter_tool_blocks)
+                )
+            except (TypeError, ValueError):
+                continue
             block_index = openrouter_tool_blocks.get(tool_index)
             if block_index is None:
                 block_index = _next_block_index(blocks)
                 openrouter_tool_blocks[tool_index] = block_index
                 blocks[block_index] = {"type": "tool_use", "input": {}}
             block = blocks[block_index]
-            function = tool_call.get("function") or {}
+            function = tool_call.get("function")
+            if not isinstance(function, Mapping):
+                continue
             if function.get("name"):
                 block["name"] = function["name"]
             if tool_call.get("id"):
                 block["id"] = tool_call["id"]
             arguments = function.get("arguments")
-            if arguments:
+            if isinstance(arguments, str) and arguments:
                 input_buffers[tool_index] = (
                     input_buffers.get(tool_index, "") + arguments
                 )
@@ -312,6 +363,23 @@ class MessagesAPIProvider:
 def _next_block_index(blocks: dict[int, dict]) -> int:
     """返回不与已有 content block 冲突的新索引。"""
     return max(blocks, default=-1) + 1
+
+
+def _valid_stream_blocks(blocks: dict[int, dict]) -> list[dict]:
+    """丢弃断流或畸形事件留下的不可执行 content block。"""
+    valid: list[dict] = []
+    for index in sorted(blocks):
+        block = blocks[index]
+        if block.get("type") == "text" and isinstance(block.get("text"), str):
+            valid.append(block)
+        elif (
+            block.get("type") == "tool_use"
+            and isinstance(block.get("id"), str)
+            and isinstance(block.get("name"), str)
+            and isinstance(block.get("input"), dict)
+        ):
+            valid.append(block)
+    return valid
 
 
 def _iter_sse(response):
