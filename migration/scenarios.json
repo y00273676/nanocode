@@ -1,0 +1,84 @@
+[
+  {
+    "id": "cli-version",
+    "runner": "cli",
+    "args": ["--version"]
+  },
+  {
+    "id": "cli-help",
+    "runner": "cli",
+    "args": ["--help"]
+  },
+  {
+    "id": "cli-help-precedence",
+    "runner": "cli",
+    "args": ["--json", "--help"]
+  },
+  {
+    "id": "cli-version-abbreviation",
+    "runner": "cli",
+    "args": ["--ver"]
+  },
+  {
+    "id": "cli-prompt-equals-conflict",
+    "runner": "cli",
+    "args": ["--diagnose", "--prompt=value", "--json"]
+  },
+  {
+    "id": "cli-double-dash",
+    "runner": "cli",
+    "args": ["--", "--version"]
+  },
+  {
+    "id": "cli-json-equals-rejected",
+    "runner": "cli",
+    "args": ["--json=true"]
+  },
+  {
+    "id": "cli-prompt-option-value-rejected",
+    "runner": "cli",
+    "args": ["--prompt", "--json"]
+  },
+  {
+    "id": "cli-json-requires-prompt",
+    "runner": "cli",
+    "args": ["--json"]
+  },
+  {
+    "id": "cli-diagnose-deterministic",
+    "runner": "cli",
+    "env": {
+      "NANOCODE_PROVIDERS": "",
+      "ANTHROPIC_API_KEY": "diagnostic-only",
+      "OPENROUTER_API_KEY": "",
+      "NANOCODE_OS_SANDBOX": "none",
+      "NANOCODE_SANDBOX_ROOT": "<FIXTURES>/diagnose-workspace"
+    },
+    "stdout_json": true,
+    "args": ["--diagnose"]
+  },
+  {
+    "id": "eval-default",
+    "runner": "eval",
+    "args": [],
+    "timeout": 60
+  },
+  {
+    "id": "eval-max-tool-rounds-failure",
+    "runner": "eval",
+    "args": ["--max-tool-rounds", "0"],
+    "timeout": 60
+  },
+  {
+    "id": "eval-min-completion-failure",
+    "runner": "eval",
+    "args": ["--min-completion-rate", "1.1"],
+    "timeout": 60
+  },
+  {
+    "id": "eval-min-recovery-failure",
+    "runner": "eval",
+    "args": ["--min-recovery-rate", "1.1"],
+    "timeout": 60
+  }
+]

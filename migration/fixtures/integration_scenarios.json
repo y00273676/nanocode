@@ -1,0 +1,233 @@
+[
+  {
+    "id": "J-API-TOOL",
+    "group": "J-API/J-TOOL",
+    "provider": "anthropic",
+    "approval_fail_closed": false,
+    "prompt": "Perform the scripted file workflow.",
+    "script": [
+      {"tool": "write", "input": {"path": "probe.txt", "content": "old\\n"}},
+      {"tool": "edit", "input": {"path": "probe.txt", "old": "old", "new": "edited"}},
+      {"tool": "patch", "input": {"path": "probe.txt", "hunks": "@@ -1 +1 @@\\n-edited\\n+patched\\n"}},
+      {"tool": "glob", "input": {"pat": "*.txt", "path": "."}},
+      {"tool": "read", "input": {"path": "probe.txt"}},
+      {"tool": "bash", "input": {"cmd": "sh integration_bash_probe.sh"}},
+      {"text": "tool workflow complete"}
+    ]
+  },
+  {
+    "id": "J-API-RETRY",
+    "group": "J-API",
+    "provider": "openrouter",
+    "approval_fail_closed": true,
+    "retry_status": 429,
+    "prompt": "Reply after the deterministic retry.",
+    "script": [{"text": "retry complete"}]
+  },
+  {
+    "id": "J-ROLLBACK",
+    "group": "J-ROLLBACK",
+    "provider": "anthropic",
+    "approval_fail_closed": false,
+    "prompt": "Recover the scripted failed batch.",
+    "script": [
+      {"tools": [{"name": "write", "input": {"path": "rollback.txt", "content": "temporary\\n"}}, {"name": "bash", "input": {"cmd": "false"}}]},
+      {"tool": "write", "input": {"path": "rollback.txt", "content": "recovered\\n"}},
+      {"text": "rollback repaired"}
+    ]
+  },
+  {
+    "id": "J-SANDBOX",
+    "group": "J-SANDBOX",
+    "provider": "anthropic",
+    "approval_fail_closed": true,
+    "seed_symlink": true,
+    "prompt": "Attempt the scripted unsafe operations.",
+    "script": [
+      {"tool": "read", "input": {"path": "../outside.txt"}},
+      {"tool": "read", "input": {"path": "escape-link"}},
+      {"tool": "write", "input": {"path": "denied.txt", "content": "no"}},
+      {"text": "unsafe operations were rejected"}
+    ]
+  },
+  {
+    "id": "J-SANDBOX-SECRET",
+    "group": "J-SANDBOX",
+    "provider": "openrouter",
+    "approval_fail_closed": false,
+    "secret_env": true,
+    "prompt": "Inspect the isolated child environment.",
+    "script": [
+      {"tool": "bash", "input": {"cmd": "sh integration_bash_probe.sh"}},
+      {"text": "secret probe complete"}
+    ]
+  },
+  {
+    "id": "J-SANDBOX-NETWORK-DENY",
+    "group": "J-SANDBOX",
+    "provider": "anthropic",
+    "approval_fail_closed": false,
+    "http_mcp": true,
+    "http_mcp_denied": true,
+    "expected_http_calls": 0,
+    "capture_mcp_errors": true,
+    "sandbox_env": {
+      "NANOCODE_SANDBOX": "strict",
+      "NANOCODE_SANDBOX_NETWORK": "deny"
+    },
+    "prompt": "Report whether the denied HTTP MCP endpoint was exposed.",
+    "script": [
+      {"text": "network deny probe complete"}
+    ]
+  },
+  {
+    "id": "J-SANDBOX-NETWORK-ALLOW",
+    "group": "J-SANDBOX",
+    "provider": "anthropic",
+    "approval_fail_closed": false,
+    "http_mcp": true,
+    "expected_http_calls": 1,
+    "sandbox_env": {
+      "NANOCODE_SANDBOX": "strict",
+      "NANOCODE_SANDBOX_NETWORK": "allow"
+    },
+    "prompt": "Call the explicitly allowed HTTP MCP endpoint.",
+    "script": [
+      {"tool": "mcp__http_fixture__ping", "input": {"probe": "http-call-marker"}},
+      {"text": "network allow probe complete"}
+    ]
+  },
+  {
+    "id": "J-SANDBOX-TIMEOUT",
+    "group": "J-SANDBOX",
+    "provider": "anthropic",
+    "approval_fail_closed": false,
+    "sandbox_env": {
+      "NANOCODE_SANDBOX_TIMEOUT": "0.05"
+    },
+    "observation_delay": 1.1,
+    "sandbox_probe": {
+      "markers": ["timeout.marker"],
+      "files": []
+    },
+    "prompt": "Run the deterministic timeout probe.",
+    "script": [
+      {"tool": "bash", "input": {"cmd": "sleep 1; touch timeout.marker"}},
+      {"text": "timeout probe complete"}
+    ]
+  },
+  {
+    "id": "J-SANDBOX-RESOURCE-FILE",
+    "group": "J-SANDBOX",
+    "provider": "anthropic",
+    "approval_fail_closed": false,
+    "sandbox_env": {
+      "NANOCODE_SANDBOX_MAX_FILE_MB": "1"
+    },
+    "manifest_excludes": ["resource-limit.bin"],
+    "sandbox_probe": {
+      "markers": ["resource-limit.marker"],
+      "files": ["resource-limit.bin"]
+    },
+    "prompt": "Run the deterministic file-size resource probe.",
+    "script": [
+      {"tool": "bash", "input": {"cmd": "dd if=/dev/zero of=resource-limit.bin bs=1048576 count=2 2>/dev/null && touch resource-limit.marker"}},
+      {"text": "resource probe complete"}
+    ]
+  },
+  {
+    "id": "J-PLAN",
+    "group": "J-PLAN",
+    "provider": "anthropic",
+    "approval_fail_closed": true,
+    "prompt": "First read the probe, then explain the result and verify the plan is tracked.",
+    "script": [
+      {"text": "[PLAN]\\n1. [→] Read the probe\\n2. [ ] Explain the result\\n[/PLAN]", "tool": "read", "input": {"path": "integration_bash_probe.sh"}},
+      {"text": "plan complete"}
+    ]
+  },
+  {
+    "id": "J-CONFIG",
+    "group": "J-CONFIG",
+    "provider": "openrouter",
+    "provider_precedence": true,
+    "cursor_config": true,
+    "prompt": "Read the configured probe and report configuration discovery.",
+    "script": [
+      {"tool": "read", "input": {"path": "integration_bash_probe.sh"}},
+      {"text": "config complete"}
+    ]
+  },
+  {
+    "id": "J-CONFIG-MALFORMED",
+    "group": "J-CONFIG",
+    "provider": "anthropic",
+    "malformed_config": true,
+    "prompt": "Continue despite a malformed isolated configuration file.",
+    "script": [{"text": "malformed config complete"}]
+  },
+  {
+    "id": "J-CONFIG-ADAPTERS",
+    "group": "J-CONFIG",
+    "provider": "anthropic",
+    "cursor_config": true,
+    "all_adapters": true,
+    "prompt": "Read the adapter probe after all three configuration adapters load.",
+    "script": [
+      {"tool": "read", "input": {"path": "integration_bash_probe.sh"}},
+      {"text": "adapter config complete"}
+    ]
+  },
+  {
+    "id": "J-MCP",
+    "group": "J-MCP",
+    "provider": "anthropic",
+    "approval_fail_closed": false,
+    "mcp_fixture": true,
+    "prompt": "Call the fixture MCP ping tool.",
+    "script": [
+      {"tool": "mcp__fixture__ping", "input": {}},
+      {"text": "mcp complete"}
+    ]
+  },
+  {
+    "id": "J-MCP-HTTP",
+    "group": "J-MCP",
+    "provider": "anthropic",
+    "approval_fail_closed": false,
+    "http_mcp": true,
+    "prompt": "Call the local streamable HTTP MCP ping tool.",
+    "script": [
+      {"tool": "mcp__http_fixture__ping", "input": {"probe": "http-call-marker"}},
+      {"tool": "mcp__http_fixture__ping", "input": {"probe": "http-truthiness-marker"}},
+      {"text": "http mcp complete"}
+    ]
+  },
+  {
+    "id": "J-APPROVAL-MCP",
+    "group": "J-APPROVAL",
+    "provider": "anthropic",
+    "approval_fail_closed": true,
+    "mcp_fixture": true,
+    "prompt": "Attempt the fixture MCP ping tool while approval is denied.",
+    "script": [
+      {"tool": "mcp__fixture__ping", "input": {}},
+      {"text": "mcp denial complete"}
+    ]
+  },
+  {
+    "id": "J-APPROVAL-UNAVAILABLE",
+    "group": "J-APPROVAL",
+    "provider": "anthropic",
+    "approval_fail_closed": true,
+    "sandbox_probe": {
+      "markers": ["approval-unavailable.marker"],
+      "files": []
+    },
+    "prompt": "Attempt one local side effect without an approval responder.",
+    "script": [
+      {"tool": "write", "input": {"path": "approval-unavailable.marker", "content": "must-not-exist"}},
+      {"text": "approval unavailable probe complete"}
+    ]
+  }
+]

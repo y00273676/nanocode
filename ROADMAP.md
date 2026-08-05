@@ -87,11 +87,23 @@ nanocode 已完成 MVP 阶段的记忆压缩、错误重试、规划提示、工
 
 - [x] 建立跨文件修改、测试修复、超时、MCP 断连、冲突写入和压缩场景
 - [x] 记录完成率、工具轮数、失败恢复率和 token 使用
-- [x] CI 覆盖支持的 Python 版本
+- [x] 历史 Python 实现的 CI 覆盖支持版本
 - [x] 增加 `pyproject.toml`、版本号和可安装 CLI
 - [x] 日志支持 JSONL trace，并默认隐藏密钥和敏感环境变量
 
-在 Phase 1–2 完成前，暂缓子 agent、向量数据库、GUI 和更多内置工具。
+Phase 1–2 完成后，子 agent 已以只读 MVP 形式落地；向量数据库、GUI 和更多内置工具仍暂缓。
+
+## 已落地能力：第一版只读子 agent MVP
+
+父 agent 可通过 `spawn_agent(prompt)` 把独立调查任务交给子 agent。
+
+- [x] 每个子 agent 使用独立的 messages、provider、snapshot、runtime、cancellation 和 metrics。
+- [x] 子 registry 只允许 `read`、`glob`、`grep`、`list_skills`、`load_skill`；不能写文件、使用 `bash` 或 MCP，也不能递归调用 `spawn_agent`。
+- [x] 多个连续的 `spawn_agent` 复用现有最多 8 个 worker 的有界并行；启用 hooks 时按现有规则串行。
+- [x] `spawn_agent` 的额外模型网络请求和费用按 `external/network` 影响走审批；非交互模式默认 fail-closed。
+- [x] 子 agent 只返回最终文本和运行元数据；TUI 暂无子任务实时树。
+
+这是只读调查 MVP，不包含共享写协作或文件冲突合并。
 
 ---
 
@@ -170,4 +182,17 @@ Roadmap 3.0 不继续横向增加工具数量，而是先把这些能力变成�
 - 审批、执行、重试、回滚和终止可通过同一组 correlation ID 复盘
 - 非交互调用不得输出 ANSI 或混杂文本，并对不可审批副作用 fail-closed
 
-暂不进入 0.3 范围：子 agent、GUI、向量数据库、插件市场和更多内置工具。
+暂不进入 0.3 范围：GUI、向量数据库、插件市场和更多内置工具。只读子 agent MVP 已单独落地，但不包含共享写协作。
+
+---
+
+# Roadmap 4.0：Go 迁移与可复现发布
+
+- [x] Go 1.26 标准库实现覆盖完整运行时与 13 个离线评测。
+- [x] 默认门切换为 gofmt、vet、test、race、eval 和四目标归档验证。
+- [x] macOS/Linux 原生 CI 与 amd64/arm64 静态二进制发布流程。
+- [x] 完成 J-API、J-TOOL、J-MCP、J-CONFIG、J-SESSION、J-TRACE、J-SANDBOX 等全部语言中立差分组。
+- [x] 冻结 G6 零未解释差异报告，由独立清理批次移除 Python 基线和旧 PyPI 元数据。
+- [x] 在 Go-only 工作树重跑发布门，进入 G7。
+
+迁移证据保存在 `migration/`；Fernet、正则、资源限制和平台边界均由差分夹具、Go 回归或明确的 fail-closed 边界覆盖。

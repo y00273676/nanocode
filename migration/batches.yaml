@@ -1,0 +1,90 @@
+rulebook_version: 2
+batches:
+  - id: B-001
+    name: core-contracts
+    sources: [errors.py, result_types.py, tool_spec.py, approval.py, retry.py, theme.py, nanocode_version.py]
+    outputs: [errors.go, result_types.go, tool_spec.go, approval.go, retry.go, theme.go, version.go]
+    depends_on: []
+    status: passed
+    evidence: ["go test ./... PASS", "go vet ./... PASS", "go test -race ./... PASS", "independent review findings F-001..F-003 fixed"]
+    validation: [go test ./...]
+  - id: B-002
+    name: platform-state
+    sources: [fs_utils.py, os_isolation.py, sandbox.py, runtime_control.py, snapshots.py, patch_utils.py]
+    outputs: [fs_utils.go, os_isolation.go, sandbox.go, runtime_control.go, snapshots.go, patch_utils.go]
+    depends_on: [B-001]
+    status: passed
+    evidence: ["go test -count=1 ./... PASS", "go vet ./... PASS", "go test -race -count=1 ./... PASS", "independent review findings F-004..F-008 fixed", "TODO(port) G-014 tracked"]
+    validation: [go test ./...]
+  - id: B-003
+    name: config-skills-hooks
+    sources: [config, skills.py, hooks.py]
+    outputs: [config.go, config_adapters.go, skills.go, hooks.go]
+    depends_on: [B-001, B-002]
+    status: passed
+    evidence: ["go test -count=1 ./... PASS", "go vet ./... PASS", "go test -race -count=1 ./... PASS", "Python 161 tests PASS", "neutral CLI judge PASS", "independent review findings F-009..F-014 fixed", "TODO(port) G-011 tracked"]
+    validation: [go test ./...]
+  - id: B-004
+    name: state-provider-observability
+    sources: [planning.py, memory.py, metrics.py, model_provider.py, api_client.py, session.py, trace_logger.py, trace_replay.py]
+    outputs: [planning.go, memory.go, metrics.go, model_provider.go, session.go, trace_logger.go, trace_replay.go]
+    depends_on: [B-001, B-002]
+    status: passed
+    evidence: ["go test -count=1 ./... PASS", "go vet ./... PASS", "go test -race -count=2 ./... PASS", "Python 161 tests PASS", "offline eval 13/13 PASS", "neutral CLI judge PASS", "independent review findings F-018..F-021 fixed"]
+    validation: [go test ./...]
+  - id: B-005
+    name: mcp
+    sources: [mcp_client.py, mcp_manager.py]
+    outputs: [mcp_client.go, mcp_manager.go]
+    depends_on: [B-001, B-002, B-003]
+    status: passed
+    evidence: ["go test -count=1 ./... PASS", "go vet ./... PASS", "go test -race -count=1 ./... PASS", "MCP targeted count=10 PASS", "MCP targeted race count=3 PASS", "independent review findings F-022..F-027 fixed"]
+    validation: [go test ./...]
+  - id: B-006
+    name: tool-runtime
+    sources: [tool_backends.py, tools_builtin.py, registry.py]
+    outputs: [tool_backends.go, tools_builtin.go, registry.go]
+    depends_on: [B-001, B-002, B-003, B-005]
+    status: passed
+    evidence: ["go test -count=1 ./... PASS", "go vet ./... PASS", "go test -race -count=1 ./... PASS", "independent review findings F-030..F-039 fixed", "TODO(port) G-017 tracked"]
+    validation: [go test ./...]
+  - id: B-007
+    name: agent-cli
+    sources: [agent_loop.py, cli_ui.py, commands.py]
+    outputs: [agent_loop.go, cli_ui.go, commands.go]
+    depends_on: [B-003, B-004, B-005, B-006]
+    status: passed
+    evidence: ["go test -count=1 ./... PASS", "go vet ./... PASS", "go test -race -count=1 ./... PASS", "independent review findings F-040..F-044 fixed", "key regressions count=3 PASS"]
+    validation: [go test ./...]
+  - id: B-008
+    name: executable
+    sources: [nanocode.py]
+    outputs: [main.go]
+    depends_on: [B-007]
+    status: passed
+    evidence: ["go test/vet/race PASS", "darwin/arm64 native and linux/amd64 cross-build PASS", "independent findings F-045..F-056 fixed", "F-057 internal borrowed-reader boundary tracked", "neutral CLI judge PASS"]
+    validation: [go test ./..., go build .]
+  - id: B-009
+    name: evals-parity
+    sources: [evals]
+    outputs: [evals.go, parity fixtures]
+    depends_on: [B-008]
+    status: passed
+    evidence: ["13/13 Go offline eval PASS", "exact aggregate 17 rounds and 300/150 tokens PASS", "go test/vet/race PASS", "independent findings F-060..F-071 fixed", "nanocode evals entry wired"]
+    validation: [go test ./..., go vet ./..., go test -race ./...]
+  - id: B-010
+    name: go-build-release-documentation
+    sources: [Makefile, pyproject.toml, README.md, AGENTS.md, .github/workflows, scripts/check_distribution.py]
+    outputs: [Makefile, README.md, AGENTS.md, .github/workflows/ci.yml, .github/workflows/release.yml, Go distribution checker]
+    depends_on: [B-008, B-009]
+    status: passed
+    evidence: ["Go defaults and CI PASS", "four deterministic release archives PASS", "28-scenario G6 integration judge PASS", "16/16 mutations detected"]
+    validation: [make check, make test, make race, make eval, make release-check]
+  - id: B-011
+    name: python-cleanup
+    sources: [Python production, tests, package metadata]
+    outputs: [Go-only repository]
+    depends_on: [B-010, G6]
+    status: passed
+    evidence: ["71/71 tracked Python files removed", "zero project .py/.pyc/.pyo", "Go-only fmt/vet/test/race/eval/parity PASS", "four deterministic release archives PASS", "independent completion audit PASS"]
+    validation: [go test ./..., go vet ./..., go test -race ./..., make release-check]
