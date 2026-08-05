@@ -1,45 +1,36 @@
-name: tests
+name: Go CI
 
 on:
   push:
   pull_request:
 
 jobs:
-  quality:
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
-        with:
-          python-version: "3.11"
-      - name: Run code quality checks
-        run: make lint
-
-  unittest:
-    runs-on: ubuntu-latest
+  go:
+    name: ${{ matrix.os }} Go 1.26
+    runs-on: ${{ matrix.os }}
     strategy:
+      fail-fast: false
       matrix:
-        python-version: ["3.10", "3.11", "3.12", "3.13"]
+        os: [ubuntu-latest, macos-latest]
     steps:
       - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-go@v5
         with:
-          python-version: ${{ matrix.python-version }}
-      - name: Run unit tests
-        run: python -m unittest discover tests
-      - name: Compile modules
-        run: python -m py_compile *.py config/*.py config/adapters/*.py
-
-  package:
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
-        with:
-          python-version: "3.11"
-      - name: Build wheel and source distribution
-        run: |
-          python -m pip install --upgrade build
-          python -m build
-      - name: Smoke test installed distributions
-        run: python scripts/check_distribution.py dist/*.whl dist/*.tar.gz
+          go-version: "1.26.x"
+          check-latest: true
+      - name: Verify formatting
+        run: make fmt-check
+      - name: Vet
+        run: make vet
+      - name: Unit tests
+        run: make test
+      - name: Race tests
+        run: make race
+      - name: Build Go binary
+        run: make build
+      - name: Offline evaluation gate
+        run: make eval
+      - name: Verify frozen parity evidence
+        run: make parity
+      - name: Cross-platform distribution and smoke checks
+        run: make release-check

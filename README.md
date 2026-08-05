@@ -1,6 +1,6 @@
 # nanocode
 
-一个极简的本地终端 coding agent：零外部依赖、纯 Python 标准库实现，支持工具调用、skills、hooks 和 MCP。
+一个极简的本地终端 coding agent：零外部依赖、纯 Go 标准库实现，支持工具调用、skills、hooks 和 MCP。
 
 它的目标不是做成庞大的平台，而是保留一个足够小、足够清楚、能自己继续迭代自己的 agent 核心。
 
@@ -21,7 +21,7 @@
 - **可观测**：完成率/恢复率指标，脱敏 JSONL trace
 - **终端体验**：彩色输出，支持简单 Markdown 粗体渲染和流式模型文本
 
-要求 **Python ≥ 3.10**，无任何运行时第三方依赖。
+源码构建要求 **Go 1.26**；发布二进制不需要额外运行时或第三方依赖。支持 macOS 和 Linux（amd64/arm64）。
 
 ## 当前状态
 
@@ -42,13 +42,13 @@
 ## 工作方式
 
 1. 终端 REPL 读取用户输入
-2. `handle_command` 判断是否为斜杠命令，否则进入 agent 循环
-3. `prepare_user_turn`：若判断为复杂任务且尚无活动计划，注入 plan-first 提示
-4. `maybe_compress`：接近 token 预算时压缩早期对话为摘要
+2. `HandleCommand` 判断是否为斜杠命令，否则进入 agent 循环
+3. `PrepareUserTurn`：若判断为复杂任务且尚无活动计划，注入 plan-first 提示
+4. `MaybeCompress`：接近 token 预算时压缩早期对话为摘要
 5. 通过 Anthropic / OpenRouter **Messages API** 发送消息，并附带 `tools`
 6. 可重试错误（408/429/500/502/503/504 等）自动指数退避重试，最多 3 次
-7. 如果模型返回 `tool_use`，`run_tool_batch` 在本地执行对应工具
-8. `after_tool_nudge`：有活动计划时根据成败推送计划追踪提示
+7. 如果模型返回 `tool_use`，`RunToolBatch` 在本地执行对应工具
+8. `AfterToolNudge`：有活动计划时根据成败推送计划追踪提示
 9. 将工具结果作为 `tool_result` 追加回对话
 10. 重复，直到模型不再请求工具
 
@@ -56,19 +56,19 @@
 flowchart TB
     User[用户输入] --> Cmd{斜杠命令?}
     Cmd -- 是 --> Command[执行命令]
-    Cmd -- 否 --> Plan[prepare_user_turn: 复杂任务注入计划提示]
-    Plan --> Compress[maybe_compress: 压缩早期对话]
-    Compress --> Api[call_api / ModelProvider.complete]
+    Cmd -- 否 --> Plan[PrepareUserTurn: 复杂任务注入计划提示]
+    Plan --> Compress[MaybeCompress: 压缩早期对话]
+    Compress --> Api[CallAPI / ModelProvider.Complete]
     Api --> Retry{可重试错误?}
     Retry -- 是 --> Api
     Retry -- 否 --> Model[模型返回 text / tool_use]
-    Model --> Tools[run_tool_batch: 本地工具 / MCP / skills]
+    Model --> Tools[RunToolBatch: 本地工具 / MCP / skills]
     Tools --> Rollback{批次失败?}
     Rollback -- 是 --> RB[回滚本批文件变更]
     Rollback -- 否 --> Commit[提交快照]
     RB --> Results[tool_result]
     Commit --> Results
-    Results --> Nudge[after_tool_nudge: 计划追踪]
+    Results --> Nudge[AfterToolNudge: 计划追踪]
     Nudge --> Api
     Model --> Final[最终回答]
 ```
@@ -91,12 +91,12 @@ flowchart TB
 
 ### 工具并行与回滚
 
-模型一轮内可能返回多个 `tool_use`，`run_tool_batch` 按以下规则执行：
+模型一轮内可能返回多个 `tool_use`，`RunToolBatch` 按以下规则执行：
 
-- 只有连续且标记为 `parallel_safe` 的只读工具（如 `read`、`glob`、`grep`）才用 `ThreadPoolExecutor`（最多 8 workers）并行；并行还需 hooks 未启用，避免钩子副作用竞态。
+- 只有连续且标记为 `parallel_safe` 的只读工具（如 `read`、`glob`、`grep`）才用有界 goroutine（最多 8 workers）并行；并行还需 hooks 未启用，避免钩子副作用竞态。
 - `write`/`edit`/`patch`/`bash`/`undo`/MCP 等变更类工具按模型给出的顺序串行执行。
-- 同一批次中任一变更类工具失败时，自动 `rollback_batch` 回滚本批已写入的文件变更，避免留下半成品；回滚后已成功工具的结果标记为 `rolled_back`，提示模型重试。
-- 全部成功才 `commit_batch` 提交快照，供后续 `/undo`、`/diff` 使用。
+- 同一批次中任一变更类工具失败时，自动 `SnapshotStore.RollbackBatch` 回滚本批已写入的文件变更，避免留下半成品；回滚后已成功工具的结果标记为 `rolled_back`，提示模型重试。
+- 全部成功才 `SnapshotStore.CommitBatch` 提交快照，供后续 `/undo`、`/diff` 使用。
 
 `undo` 只保证回退 nanocode 通过 `write`/`edit`/`patch` 记录的文件修改。Shell 命令可能产生任意副作用，系统不会再用隐藏用户工作区改动的方式假装这些副作用可以安全撤销。
 
@@ -170,17 +170,17 @@ MCP server 支持两种方式：
 
 规划不作为独立模块，而是 prompt 注入 + agent 循环里的少量状态追踪：
 
-- `prepare_user_turn` 用启发式判断是否为多步骤复杂任务（关键词、动作数量、编号列表等），若是且尚无活动计划，追加 plan-first 提示，要求模型先输出 `[PLAN] ... [/PLAN]` 包裹的编号计划（3–7 步）。
+- `PrepareUserTurn` 用启发式判断是否为多步骤复杂任务（关键词、动作数量、编号列表等），若是且尚无活动计划，追加 plan-first 提示，要求模型先输出 `[PLAN] ... [/PLAN]` 包裹的编号计划（3–7 步）。
 - 执行中模型更新计划，用标记区分状态：`[x]` 完成、`[→]` 进行中、` ` 待办。
-- `update_plan_state` 只用当前 assistant 响应中的新计划更新会话级 `PlanState`。
-- `after_tool_nudge` 在有活动计划时，根据工具成败推送 `FAILURE_NUDGE`（步骤失败，回顾并修订计划）或 `CONTINUE_NUDGE`（步骤完成，更新计划后继续）。
+- `UpdatePlanState` 只用当前 assistant 响应中的新计划更新会话级 `PlanState`。
+- `AfterToolNudge` 在有活动计划时，根据工具成败推送 `FailureNudge`（步骤失败，回顾并修订计划）或 `ContinueNudge`（步骤完成，更新计划后继续）。
 - 计划本身存在于 messages 里，由模型读写，不依赖外部存储。
 
 `/plan` 查看当前计划；`/plan complete` 或 `/plan abandon` 更新状态。
 
 ## 记忆与上下文压缩
 
-`memory.maybe_compress` 实现 sliding window + token 预算感知压缩：
+`MaybeCompress` 实现 sliding window + token 预算感知压缩：
 
 - 默认 token 预算 90,000，达到 85% 阈值或用户轮次超过 6 轮时触发（`/compact` 可强制）。
 - 把早期对话压成一条摘要消息，**不额外调 LLM**，而是按固定字段抽取：`[User constraints]`、`[Modified files]`、`[Test results]`、`[Key decisions]`、`[Remaining steps]`。
@@ -195,11 +195,11 @@ MCP server 支持两种方式：
 - 启动时若发现 checkpoint，可恢复最近一次会话。
 - `/save`、`/restore` 提供手动保存与恢复。
 - 会话目录和文件使用 `0700`/`0600` 权限，跨进程版本检查和文件锁避免静默覆盖。
-- `NANOCODE_SESSION_MAX_AGE_DAYS` 可设置保留期限；安装 `nanocode[encryption]` 后可用 Fernet 密钥进行认证加密。
+- `NANOCODE_SESSION_MAX_AGE_DAYS` 可设置保留期限；`NANOCODE_SESSION_ENCRYPTION_KEY` 可配置兼容 Fernet 的认证加密。
 
 ## 重试
 
-`retry.retry_with_backoff` 对 `RetryableError` 做指数退避：最多 3 次，基础延迟 1 秒，退避 `1s → 2s → 4s`。HTTP 408/409/425/429/500/502/503/504 及网络错误转换为可重试错误；流式错误也按 `overload`/`rate_limit`/`timeout`/`unavailable` 等标记判断是否可重试。超过重试次数后向用户报告失败，不进入下一轮工具循环。
+`RetryWithBackoff` 对 `RetryableError` 做指数退避：最多 3 次，基础延迟 1 秒，退避 `1s → 2s → 4s`。HTTP 408/409/425/429/500/502/503/504 及网络错误转换为可重试错误；流式错误也按 `overload`/`rate_limit`/`timeout`/`unavailable` 等标记判断是否可重试。超过重试次数后向用户报告失败，不进入下一轮工具循环。
 
 ## 指标与 Trace
 
@@ -240,7 +240,7 @@ MCP server 支持两种方式：
 | `API_TIMEOUT` | Messages API 请求超时，默认 120 秒 |
 | `NANOCODE_SESSION_FILE` | 覆盖会话 checkpoint 文件路径 |
 | `NANOCODE_SESSION_MAX_AGE_DAYS` | 会话最大保留天数 |
-| `NANOCODE_SESSION_ENCRYPTION_KEY` | 使用 `nanocode[encryption]` 提供的 Fernet 认证加密 |
+| `NANOCODE_SESSION_ENCRYPTION_KEY` | 使用 URL-safe base64 Fernet 密钥进行认证加密 |
 | `NANOCODE_TRACE` | 设置为 `1` 开启 JSONL trace |
 | `NANOCODE_TRACE_FILE` | 覆盖 JSONL trace 文件路径 |
 | `NANOCODE_TRACE_MAX_BYTES` / `NANOCODE_TRACE_RETENTION` | trace 轮转大小和保留份数 |
@@ -275,7 +275,7 @@ MCP server 支持两种方式：
 
 ```bash
 export NANOCODE_SANDBOX=workspace
-python3 nanocode.py
+./build/nanocode
 ```
 
 更严格的策略：
@@ -283,10 +283,16 @@ python3 nanocode.py
 ```bash
 export NANOCODE_SANDBOX=strict
 export NANOCODE_SANDBOX_MAX_MEMORY_MB=1024
-python3 nanocode.py
+./build/nanocode
 ```
 
 标准库策略负责路径、命令和资源上限；OS backend 进一步包装 bash、hooks 和 stdio MCP。`auto` 在宿主没有可用 backend 时会明确显示降级状态，显式指定而不可用则 fail-closed。
+
+### 兼容边界
+
+- 配置匹配器和 `grep` 使用 Go RE2。lookaround、反向引用、条件表达式等 Python-only 正则会以稳定的 `unsupported_regex` 失败，不会退化成更宽松的匹配。
+- 子进程 CPU、地址空间、进程数和文件大小上限在 macOS/Linux 中由受限 helper 进程应用；未声明支持的平台会 fail closed。
+- 非交互 JSON 模式要求能安全隔离进程 stdout，因此当前只声明支持 macOS/Linux。
 
 ### 提供商
 
@@ -300,40 +306,40 @@ nanocode 会从这些 provider 里读取配置并合并，用 `NANOCODE_PROVIDER
 
 ## 使用
 
-安装为 CLI：
+从源码构建 CLI：
 
 ```bash
-python3 -m pip install .
-nanocode
+make build
+./build/nanocode
 ```
 
 安装后可用以下命令确认发行版本：
 
 ```bash
-nanocode --version
+./build/nanocode --version
 ```
 
 生产脚本可先诊断配置，再执行单次 JSON 任务：
 
 ```bash
-nanocode --diagnose
-nanocode --prompt "修复测试并报告结果" --json
+./build/nanocode --diagnose
+./build/nanocode --prompt "修复测试并报告结果" --json
 ```
 
 退出码固定为：`0` 成功、`1` 内部错误、`2` 参数错误、`3` 配置错误、`4` 任务未完成。非交互模式不会弹出审批提示，未预先授权的副作用默认拒绝。
 
-直接运行：
+配置 Anthropic 后运行：
 
 ```bash
 export ANTHROPIC_API_KEY="your-key"
-python nanocode.py
+./build/nanocode
 ```
 
 ### OpenRouter
 
 ```bash
 export OPENROUTER_API_KEY="your-key"
-python nanocode.py
+./build/nanocode
 ```
 
 指定模型：
@@ -341,7 +347,7 @@ python nanocode.py
 ```bash
 export OPENROUTER_API_KEY="your-key"
 export MODEL="openai/gpt-5.2"
-python nanocode.py
+./build/nanocode
 ```
 
 ## 命令
@@ -363,22 +369,16 @@ python nanocode.py
 
 ## 开发检查
 
-`make fix` 会在首次运行时自动创建 `.venv`（Python 3.11）并安装开发工具。也可以只初始化环境：
+格式化 Go 代码：
 
 ```bash
-make install-dev
+make fmt
 ```
 
-自动修复 Ruff 告警、整理 import、格式化代码，并运行 Pyright：
+运行默认静态与测试门：
 
 ```bash
-make fix
-```
-
-只检查、不修改文件：
-
-```bash
-make lint
+make check
 ```
 
 运行测试：
@@ -396,59 +396,34 @@ make eval
 评测覆盖完整 agent turn、文件修改与回滚、测试修复、会话恢复、上下文压缩、MCP
 恢复、prompt injection、秘密环境变量、混淆 Shell、恶意 MCP 和符号链接逃逸。默认阈值会检查
 完成率、失败恢复率、工具轮数和人工介入情况；需要机器可读报告时可运行
-`python -m evals --json report.json`。
+`./build/nanocode evals --json report.json`。
 
-设置真实 API key 后，可选择运行受限工作区中的真实模型冒烟评测：
-
-```bash
-python -m evals.live
-```
-
-构建 wheel 和 sdist，并分别在源码目录外的干净虚拟环境验证安装与 CLI：
+构建 macOS/Linux、amd64/arm64 四种归档并验证校验和、文件清单和本机二进制：
 
 ```bash
-make package
+make release-check
 ```
 
-测试放在 `tests/`，用 `unittest`。关键测试：`test_core.py`（memory/planning/retry/hooks/commands）、`test_files.py`（patch/snapshots）、`test_tool_batch.py`（并行执行顺序与回滚）。
+Go 测试与实现并列放在根目录的 `*_test.go`。`make parity` 验证已冻结的迁移 capture 未被意外改写；完整 G6 结果见 `migration/final-parity-report.md`。
 
 ## 代码结构
 
 | 模块 | 作用 | 关键类/函数 |
 |------|------|------------|
-| `nanocode.py` | 薄入口：组装依赖、启动 REPL | `main()` |
-| `agent_loop.py` | agent 内层循环、工具批处理与回滚 | `run_tool_batch()`, `run_agent_turn()` |
-| `api_client.py` | 兼容旧调用方的 API 入口 | `call_api()` |
-| `model_provider.py` | 可注入的 Messages API provider、流式输出和 usage | `ModelProvider`, `MessagesAPIProvider`, `make_default_provider()` |
-| `cli_ui.py` | 终端输出与状态摘要 | `print_tool_result()`, `print_status()` |
-| `commands.py` | 斜杠命令注册与处理 | `CommandContext`, `@command`, `handle_command()` |
-| `registry.py` | 工具注册与 backend 委派 | `ToolRegistry`, `make_registry()` |
-| `tool_backends.py` | builtin / skill / MCP 执行后端 | `BuiltinToolBackend`, `SkillToolBackend`, `MCPToolBackend` |
-| `tool_spec.py` | `Tool`、`Param`、`HookBinding` 定义 | — |
-| `result_types.py` | 统一 `ToolResult` 协议 | `ToolResult`, `tool_result_is_failure()` |
-| `errors.py` | 结构化异常 | `ToolError` / `FatalError` / `RetryableError` |
-| `fs_utils.py` | `safe_read` / `safe_write` 等文件 I/O | — |
-| `tool_types.py` | 兼容 re-export 层 | — |
-| `tools_builtin.py` | 内置工具定义 | `make_builtin_tools(store)` |
-| `skills.py` | skills 发现、列表、加载和系统提示词 | `build_system_prompt()`, `load_skill_body()` |
-| `hooks.py` | hooks 执行与声明式事件路由 | `HookRunner`, `HookBinding` |
-| `mcp_client.py` | MCP stdio / HTTP 客户端 | `StdioTransport`, `HTTPTransport`, `MCPClient` |
-| `mcp_manager.py` | 多 MCP server 管理 | `MCPManager` |
-| `sandbox.py` | 工作区路径、命令和子进程资源策略 | `SandboxPolicy` |
-| `os_isolation.py` | sandbox-exec / bubblewrap / Docker 隔离包装 | `OSIsolationBackend` |
-| `approval.py` | UI 无关的副作用审批策略 | `ApprovalPolicy`, `ApprovalRequest` |
-| `runtime_control.py` | 预算、终止原因和取消传播 | `RuntimeBudget`, `CancellationToken` |
-| `memory.py` | sliding window 上下文压缩 | `maybe_compress()`, 90k token 预算 |
-| `planning.py` | 规划能力（plan-first prompt + 状态追踪） | `prepare_user_turn()`, `after_tool_nudge()`, `PlanState` |
-| `session.py` | 原子会话 checkpoint 和恢复 | `SessionStore`, `SessionState` |
-| `metrics.py` | 完成率、工具轮次、失败恢复和 token 指标 | `Metrics` |
-| `trace_logger.py` | 脱敏 JSONL 执行 trace | `TraceLogger` |
-| `trace_replay.py` | trace 回放和失败时间线 | `TraceReplay` |
-| `snapshots.py` | 变更长快照（undo/diff 基线） | `SnapshotStore`, `SnapshotRecorder` |
-| `retry.py` | 指数退避重试 | `retry_with_backoff()`, 3 次重试 |
-| `patch_utils.py` | Unified diff 应用和生成 | `apply_unified_patch()`, `unified_diff()` |
-| `theme.py` | 终端颜色常量 | — |
-| `config/` | 配置加载层（Cursor/Claude/Codex 适配器） | `load_all()` → `NanocodeConfig` |
+| `main.go` | 参数解析、依赖组装、REPL 与 JSON 单任务入口 | `Main()`, `RunNonInteractive()` |
+| `agent_loop.go` | agent 内层循环、工具批处理与回滚 | `RunToolBatch()`, `RunAgentTurn()` |
+| `model_provider.go` | Messages API、SSE、重试分类和 usage | `ModelProvider`, `MessagesAPIProvider` |
+| `commands.go` / `cli_ui.go` | 斜杠命令与终端渲染 | `HandleCommand()`, `PrintStatus()` |
+| `registry.go` / `tool_backends.go` | 工具注册和 builtin/skill/MCP backend | `ToolRegistry`, `MakeRegistry()` |
+| `tools_builtin.go` | read/write/edit/glob/grep/bash 等内置工具 | `MakeBuiltinTools()` |
+| `config.go` / `config_adapters.go` | Cursor/Claude/Codex 配置发现 | `LoadAll()` |
+| `hooks.go` | 声明式 hook 执行 | `HookRunner` |
+| `mcp_client.go` / `mcp_manager.go` | stdio/HTTP MCP 与多 server 管理 | `MCPClient`, `MCPManager` |
+| `sandbox.go` / `os_isolation.go` | 工作区、子进程和 OS 隔离策略 | `SandboxPolicy` |
+| `planning.go` / `memory.go` | plan-first 状态和上下文压缩 | `PlanState`, `MaybeCompress()` |
+| `session.go` / `snapshots.go` | checkpoint、恢复、undo/diff | `SessionStore`, `SnapshotStore` |
+| `metrics.go` / `trace_logger.go` | 指标与脱敏 JSONL trace | `Metrics`, `TraceLogger` |
+| `evals.go` | 13 个确定性离线 agent 评测 | `RunEvaluations()`, `RunEvalCLI()` |
 
 ## 示例
 
@@ -457,10 +432,10 @@ make package
 ❯ what files are here?
 ────────────────────────────────────────
 
-⏺ Glob(**/*.py)
-  ⎿  nanocode.py
+⏺ Glob(**/*.go)
+  ⎿  main.go
 
-⏺ There's one Python file: nanocode.py
+⏺ The Go entry point is main.go.
 ```
 
 ## 备注

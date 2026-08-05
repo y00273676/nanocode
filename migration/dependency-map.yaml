@@ -1,0 +1,25 @@
+version: 1
+source_units: 45
+runtime_cycles: []
+layers:
+  L0: [errors, config.normalize, nanocode_version, theme, os_isolation]
+  L1: [result_types, tool_spec, approval, tool_types, retry]
+  L2: [fs_utils, sandbox, runtime_control, snapshots, patch_utils, trace_logger, trace_replay]
+  L3: [config.adapters.common, config.adapters.cursor, config.adapters.claude, config.adapters.codex, config.loader, skills, planning, memory, metrics, session, model_provider, api_client, hooks]
+  L4: [mcp_client, mcp_manager]
+  L5: [tool_backends, tools_builtin, registry]
+  L6: [cli_ui, agent_loop, commands]
+  L7: [nanocode, evals.live, evals.runner, evals.__main__]
+coupling_groups:
+  core_contract: [errors, result_types, tool_spec, approval, tool_types, retry]
+  config: [config.normalize, config.adapters.common, config.adapters.cursor, config.adapters.claude, config.adapters.codex, config.loader, skills]
+  platform_mutation: [fs_utils, os_isolation, sandbox, runtime_control, snapshots, patch_utils, tools_builtin]
+  mcp: [mcp_client, mcp_manager, tool_backends, registry]
+  agent_state: [planning, memory, metrics, model_provider, agent_loop]
+  cli_session: [commands, cli_ui, session, trace_logger, trace_replay, nanocode]
+notes:
+  - tool_types is a Python compatibility re-export and has no Go counterpart.
+  - approval imports tool_spec only for type checking; a flat Go package avoids a cycle.
+  - config adapters are registered explicitly in Go, preserving source order.
+  - evals remain judge-owned until the production runtime is translated.
+
